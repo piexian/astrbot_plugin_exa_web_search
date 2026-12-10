@@ -21,6 +21,10 @@
 https://github.com/piexian/astrbot_plugin_exa_web_search
 ```
 
+从采用自动发布流程的新版本起，可以在 [Releases](https://github.com/piexian/astrbot_plugin_exa_web_search/releases) 下载 `astrbot_plugin_exa_web_search-vX.Y.Z.zip`，在 AstrBot 控制台的插件管理页上传安装。试用 PR 时，从对应的 Actions 运行下载 `exa-plugin-package`，解压后上传里面的插件 ZIP。
+
+`master` 上的推送改变 `metadata.yaml` 的版本号后，CI 会在检查通过后发布，说明取自 `CHANGELOG.md` 的同版本小节，并附上 GitHub 生成的 PR 与贡献者记录。要重试，在 Actions 的 **Code Quality** 中选择 `master`，勾选 `publish` 后运行。
+
 ## 配置
 
 ### 获取 API Key
@@ -146,7 +150,7 @@ EXA20FREEBUFF
 
 ```
 astrbot_plugin_exa_web_search/
-├── .github/workflows/ci.yml   # CI：单元测试、双插件宿主回归与静态检查
+├── .github/workflows/          # CI 检查、插件打包与发布
 ├── tests/                     # 业务单元测试与真实 AstrBot 双插件回归
 ├── service_protocol.py        # 原生服务契约
 ├── contract/exa-web-search/   # 消费方类型存根
