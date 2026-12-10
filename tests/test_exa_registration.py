@@ -627,12 +627,18 @@ class ExaRequestSafetyTests(PluginTestMixin, unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(result["ok"])
                 sleeper.assert_awaited_once_with(expected)
 
-    def test_four_llm_tools_are_registered_including_agent_search(self):
+    def test_registered_llm_tools_and_agent_parameters(self):
         context = FakeContext()
         self.module.ExaWebSearchPlugin(context, {})
         self.assertEqual(
             sorted(tool.name for tool in context.tools),
-            ["exa-agent-search", "exa-code-context", "exa-search", "web_fetch_exa"],
+            [
+                "exa-agent-search",
+                "exa-agent-status",
+                "exa-code-context",
+                "exa-search",
+                "web_fetch_exa",
+            ],
         )
         agent_tool = next(
             tool for tool in context.tools if tool.name == "exa-agent-search"
@@ -641,6 +647,10 @@ class ExaRequestSafetyTests(PluginTestMixin, unittest.IsolatedAsyncioTestCase):
         self.assertIn("output_schema", agent_tool.parameters["properties"])
         self.assertIn("continue_from", agent_tool.parameters["properties"])
         self.assertEqual(agent_tool.parameters["required"], ["query"])
+        status = next(tool for tool in context.tools if tool.name == "exa-agent-status")
+        self.assertEqual(set(status.parameters["properties"]), {"task_id"})
+        self.assertEqual(status.parameters["required"], ["task_id"])
+        self.assertIs(status.parameters["additionalProperties"], False)
 
 
 class ExaAgentSearchToolTests(PluginTestMixin, unittest.IsolatedAsyncioTestCase):
@@ -702,6 +712,7 @@ class ExaAgentSearchToolTests(PluginTestMixin, unittest.IsolatedAsyncioTestCase)
         self.assertEqual(created["effort"], "high")
         self.assertEqual(created["output_schema"], {"type": "object"})
         self.assertEqual(created["previous_task_id"], "r-1")
+        self.assertIs(created["created_by_llm"], True)
         self.assertEqual(created["notification_session"], "qq:GroupMessage:session")
 
     async def test_command_and_llm_use_the_same_qq_button_source_message(self):

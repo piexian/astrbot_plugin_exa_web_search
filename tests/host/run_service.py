@@ -1,4 +1,4 @@
-"""在独立进程中用 AstrBot 4.30.4、WebChat 和本地 HTTP 上游验证插件间调用。"""
+"""在 AstrBot 4.30.4 宿主中用 WebChat 和本地 HTTP 上游验证 Exa 入口。"""
 
 import asyncio
 import json
@@ -6,11 +6,19 @@ import os
 import shutil
 import sys
 from contextvars import copy_context
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import AsyncMock, patch
 
+from agent_status import (
+    FINAL_TEXT,
+    STAGED_QUERY,
+    check_agent_status,
+    invoke_tool,
+    seed_v4_archive,
+)
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 from qq_notifications import check_delayed_qq
@@ -33,7 +41,14 @@ class LocalExa:
         self.created = 0
         self.cancelled = 0
         self.runs = {}
-        self.app = web.Application()
+        self.requests = []
+        self.create_responses = {}
+        self.reserved = asyncio.Queue()
+        self.accept_create = asyncio.Event()
+        self.poll_started = asyncio.Event()
+        self.finish_poll = asyncio.Event()
+        self.staged_run = None
+        self.app = web.Application(middlewares=[self.record_request])
         self.app.add_routes(
             [
                 web.post("/search", self.search),
@@ -45,6 +60,11 @@ class LocalExa:
                 web.post("/agent/runs/{run_id}/cancel", self.cancel),
             ]
         )
+
+    @web.middleware
+    async def record_request(self, request, handler):
+        self.requests.append((request.method, request.path))
+        return await handler(request)
 
     async def search(self, request):
         payload = await request.json()
@@ -67,11 +87,29 @@ class LocalExa:
     async def create(self, request):
         self.created += 1
         run_id = f"local-{self.created}"
-        self.runs[run_id] = "running"
-        return web.json_response({"id": run_id, "status": "running"})
+        payload = await request.json()
+        query = payload["query"]
+        response = self.create_responses.get(query, {"status": "running"})
+        if query == STAGED_QUERY:
+            self.staged_run = run_id
+            self.reserved.put_nowait(payload["metadata"]["task_id"])
+            await self.accept_create.wait()
+            response = {
+                "status": "running",
+                "output": {"text": "draft", "structured": {}},
+            }
+        self.runs[run_id] = response["status"]
+        return web.json_response({"id": run_id, **response})
 
     async def run_status(self, request):
         run_id = request.match_info["run_id"]
+        if run_id == self.staged_run and not self.poll_started.is_set():
+            self.poll_started.set()
+            await self.finish_poll.wait()
+            self.runs[run_id] = "completed"
+            return web.json_response(
+                {"id": run_id, "status": "completed", "output": FINAL_TEXT}
+            )
         return web.json_response({"id": run_id, "status": self.runs[run_id]})
 
     async def events(self, request):
@@ -84,20 +122,20 @@ class LocalExa:
         return await self.run_status(request)
 
 
-async def webchat_command(host, sender, command):
+async def webchat_command(host, sender, command, conversation="conversation"):
     from astrbot.core.platform.sources.webchat.webchat_queue_mgr import (
         webchat_queue_mgr,
     )
 
     adapter = host.star_context.get_platform_inst("webchat")
-    request_id = f"{sender}-{command}"
-    output = webchat_queue_mgr.get_or_create_back_queue(request_id, "conversation")
+    request_id = f"{sender}-{conversation}-{command}"
+    output = webchat_queue_mgr.get_or_create_back_queue(request_id, conversation)
     try:
         payload = {
             "message_id": request_id,
             "message": [{"type": "plain", "text": command}],
         }
-        message = await adapter.convert_message((sender, "conversation", payload))
+        message = await adapter.convert_message((sender, conversation, payload))
         event = adapter.create_event(message)
         config_id = host.astrbot_config_mgr.get_conf_info(event.unified_msg_origin)[
             "id"
@@ -111,11 +149,6 @@ async def webchat_command(host, sender, command):
 
 
 async def check_chat_entries(host, peer):
-    from astrbot.core.agent.run_context import ContextWrapper
-    from astrbot.core.astr_agent_runtime.context import AstrAgentContext
-    from astrbot.core.astr_agent_runtime.tool_executor import FunctionToolExecutor
-
-    ctx = host.star_context
     for sender, command, expected, queries in (
         ("caller", "/exaprobe two words", SEARCH_TITLE, ["two words"]),
         ("caller", "/exa", "Exa 联网搜索", []),
@@ -126,17 +159,7 @@ async def check_chat_entries(host, peer):
         assert peer.search_queries[start:] == queries
         assert any(expected in text for text in replies), replies
 
-    tools = {tool.name: tool for tool in host.provider_manager.llm_tools.func_list}
-    run = ContextWrapper(context=AstrAgentContext(context=ctx, event=event))
-
-    async def invoke(name, **arguments):
-        results = [
-            item
-            async for item in FunctionToolExecutor.execute(
-                tools[name], run, **arguments
-            )
-        ]
-        return results[0].content[0].text
+    invoke = partial(invoke_tool, host, event)
 
     assert json.loads(await invoke("exa-search", query="tool"))["results"] == [
         {"title": SEARCH_TITLE}
@@ -236,6 +259,11 @@ async def exercise(host, root, peer, base_url):
         await service.agent_create(OWNER, "agent unavailable")
     assert error.exception.code == "feature_disabled" and peer.created == 0
     database.rmdir()
+    event, _ = await webchat_command(host, "caller", "/exa help")
+    assert (
+        await invoke_tool(host, event, "exa-agent-status", task_id="r-20260924-0001")
+    ).startswith("Error: agent_unavailable:")
+    legacy_id = seed_v4_archive(database, event.unified_msg_origin)
     assert await manager.reload(PLUGIN) == (True, None)
     assert await changes.get() is None
     service = await changes.get()
@@ -252,13 +280,13 @@ async def exercise(host, root, peer, base_url):
     ]
     assert (await service.code_context("code"))["response"] == "code"
     print(
-        "PASS: both WebChat commands, four tool handlers, full response, fetch and code",
+        "PASS: WebChat commands, search tools, full response, fetch and code context",
         flush=True,
     )
 
     await check_notification_scope(ctx, service)
     assert peer.created == 0 and await service.agent_list(OWNER) == []
-    _, task_ids = await webchat_command(host, "caller", "/exataskprobe")
+    sdk_event, task_ids = await webchat_command(host, "caller", "/exataskprobe")
     (task_id,) = task_ids
     assert peer.created == 1 and task_id.startswith("r-")
     task = (await service.agent_get(OWNER, task_id))["task"]
@@ -278,6 +306,10 @@ async def exercise(host, root, peer, base_url):
     print(
         "PASS: invalid target before create, Agent ownership, cancel and WebChat notification",
         flush=True,
+    )
+
+    archived_id = await check_agent_status(
+        host, peer, webchat_command, sdk_event, task_id, legacy_id
     )
 
     background = await service.agent_create("tests/background", "no notification")
@@ -304,6 +336,14 @@ async def exercise(host, root, peer, base_url):
         rebound is not service
         and (await rebound.agent_list(OWNER))[0]["task_id"] == task_id
     )
+    archived = await invoke_tool(
+        host, sdk_event, "exa-agent-status", task_id=archived_id
+    )
+    assert json.loads(archived) == {
+        "task_id": archived_id,
+        "status": "completed",
+        "text": FINAL_TEXT,
+    }
     await manager.turn_off_plugin(PLUGIN)
     assert await changes.get() is None
     with check.assertRaises(ServiceUnavailableError):

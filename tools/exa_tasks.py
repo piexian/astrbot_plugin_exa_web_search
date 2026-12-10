@@ -256,6 +256,7 @@ class TaskArchive:
         *,
         key_fingerprint: str = "",
         owner_plugin_id: str = "",
+        created_by_llm: bool = False,
         notification_session: str = "",
         notification_scene: str = "",
         notification_message_id: str = "",
@@ -274,6 +275,7 @@ class TaskArchive:
                 int(max_concurrency),
                 str(key_fingerprint),
                 str(owner_plugin_id).strip(),
+                created_by_llm,
                 str(notification_session).strip(),
                 str(notification_scene).strip(),
                 str(notification_message_id).strip(),
@@ -314,6 +316,14 @@ class TaskArchive:
     async def get_task(self, task_id: str) -> TaskRecord:
         async with self._lock:
             return await asyncio.to_thread(self._get_task_sync, task_id)
+
+    async def get_llm_task_status(
+        self, task_id: str, notification_session: str
+    ) -> dict[str, Any]:
+        async with self._lock:
+            return await asyncio.to_thread(
+                self._get_llm_task_status_sync, task_id, notification_session
+            )
 
     async def resolve_task(self, task_id: str) -> TaskRecord:
         async with self._lock:
@@ -430,6 +440,7 @@ class TaskArchive:
                     cost_json TEXT NOT NULL DEFAULT '{}',
                     error TEXT NOT NULL DEFAULT '',
                     owner_plugin_id TEXT NOT NULL DEFAULT '',
+                    created_by_llm INTEGER NOT NULL DEFAULT 0,
                     notification_session TEXT NOT NULL DEFAULT '',
                     notification_scene TEXT NOT NULL DEFAULT '',
                     notification_message_id TEXT NOT NULL DEFAULT '',
@@ -449,6 +460,10 @@ class TaskArchive:
             if "owner_plugin_id" not in columns:
                 connection.execute(
                     "ALTER TABLE tasks ADD COLUMN owner_plugin_id TEXT NOT NULL DEFAULT ''"
+                )
+            if "created_by_llm" not in columns:
+                connection.execute(
+                    "ALTER TABLE tasks ADD COLUMN created_by_llm INTEGER NOT NULL DEFAULT 0"
                 )
             notification_columns = {
                 "notification_session": "TEXT NOT NULL DEFAULT ''",
@@ -486,7 +501,7 @@ class TaskArchive:
                 "CREATE INDEX IF NOT EXISTS "
                 "idx_tasks_notification ON tasks(notification_status)"
             )
-            connection.execute("PRAGMA user_version=4")
+            connection.execute("PRAGMA user_version=5")
 
     def _reserve_task_sync(
         self,
@@ -495,6 +510,7 @@ class TaskArchive:
         max_concurrency: int,
         key_fingerprint: str,
         owner_plugin_id: str,
+        created_by_llm: bool,
         notification_session: str,
         notification_scene: str,
         notification_message_id: str,
@@ -531,13 +547,13 @@ class TaskArchive:
                     """
                     INSERT INTO tasks (
                         task_id, run_id, key_slot, key_fingerprint, owner_plugin_id,
-                        status, query,
+                        created_by_llm, status, query,
                         created_at, updated_at, completed_at,
                         result_json, sources_json, request_id, cost_json, error,
                         notification_session, notification_scene, notification_message_id,
                         notification_status, notification_attempts, notification_error
                     ) VALUES (
-                        ?, NULL, ?, ?, ?, 'queued', ?, ?, ?, NULL, '{}', '[]', '', '{}',
+                        ?, NULL, ?, ?, ?, ?, 'queued', ?, ?, ?, NULL, '{}', '[]', '', '{}',
                         '', ?, ?, ?,
                         CASE WHEN ? = '' THEN 'disabled' ELSE 'pending' END, 0, ''
                     )
@@ -547,6 +563,7 @@ class TaskArchive:
                         key_slot,
                         key_fingerprint,
                         owner_plugin_id,
+                        created_by_llm,
                         query,
                         timestamp,
                         timestamp,
@@ -632,6 +649,31 @@ class TaskArchive:
         if row is None:
             raise TaskNotFoundError(f"任务不存在: {task_id}")
         return TaskRecord.from_row(row)
+
+    def _get_llm_task_status_sync(
+        self, task_id: str, notification_session: str
+    ) -> dict[str, Any]:
+        uri = f"{self.db_path.resolve().as_uri()}?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=10)) as connection:
+            row = connection.execute(
+                """
+                SELECT task_id, status, result_json FROM tasks
+                WHERE task_id = ? AND created_by_llm = 1 AND owner_plugin_id = ''
+                    AND notification_session != '' AND notification_session = ?
+                """,
+                (task_id, notification_session),
+            ).fetchone()
+        if row is None:
+            raise TaskNotFoundError("Task not found in this session.")
+        archived_id, status, result_json = row
+        payload = {"task_id": archived_id, "status": status}
+        if status in TERMINAL_STATUSES:
+            result = _load_object(result_json, {})
+            if text := result.get("text"):
+                payload["text"] = text
+            if result.get("structured") is not None:
+                payload["structured"] = result["structured"]
+        return payload
 
     def _resolve_task_sync(self, task_id: str) -> TaskRecord:
         try:

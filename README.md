@@ -81,13 +81,14 @@ https://github.com/piexian/astrbot_plugin_exa_web_search
 
 ### LLM Tool 自动调用
 
-插件注册了 4 个 LLM Tool，大模型会在需要时自动调用：
+插件注册了 5 个 LLM Tool，大模型会在需要时自动调用：
 
 - **`exa-code-context`** — 获取代码示例和实现上下文
 - **`exa-search`** — 语义搜索（支持搜索类型和垂直分类）
 - **`web_fetch_exa`** — 提取网页完整内容
   - `exa-search` 默认返回 Highlights，支持 `objective`（本轮检索目标）、`system_prompt`、`output_schema`（合成输出）；`web_fetch_exa` 支持 `max_age_hours` 控制内容新鲜度，`exa-search` 支持 `user_location`。
 - **`exa-agent-search`** — 后台深度研究任务：立即返回任务号，完成后自动通知会话；支持 `effort`、`output_schema`（结构化输出）、`continue_from`（续跑）
+- **`exa-agent-status`** — 用完整任务号（如 `{"task_id": "r-20260924-0001"}`）查询本会话的 `exa-agent-search` 任务。返回最后一次本地归档的状态，以及终态已有的 `text` 和 `structured`。查询不刷新远端、不重发通知；命令、插件服务和升级前创建的任务不可查。
 
 例如，当你对 AI 说“帮我搜一下最近的 AI 新闻”时，模型会自动调用 `exa-search` 并整理结果回复你。
 
