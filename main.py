@@ -255,6 +255,7 @@ class ExaWebSearchPlugin(Star):
         # 注册 LLM 函数工具
         from .tools.exa_tools import (
             ExaAgentSearchTool,
+            ExaAgentStatusTool,
             ExaCodeContextTool,
             ExaSearchTool,
             ExaWebFetchTool,
@@ -265,6 +266,7 @@ class ExaWebSearchPlugin(Star):
             ExaCodeContextTool(plugin=self),
             ExaWebFetchTool(plugin=self),
             ExaAgentSearchTool(plugin=self),
+            ExaAgentStatusTool(plugin=self),
         )
 
     async def _send_agent_completion_notification(
@@ -1088,6 +1090,7 @@ class ExaWebSearchPlugin(Star):
             "  - LLM Tool：模型自动调用 exa-code-context\n"
             "  - LLM Tool：模型自动调用 web_fetch_exa\n"
             "  - LLM Tool：模型自动调用 exa-agent-search（后台任务）\n"
+            "  - LLM Tool：模型用 exa-agent-status 查询本会话研究任务的归档状态\n"
             "\n"
             f"当前配置:\n"
             f"  API Key: {key_status}\n"

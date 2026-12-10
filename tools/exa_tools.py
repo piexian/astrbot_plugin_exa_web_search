@@ -1,4 +1,5 @@
 import json
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -9,6 +10,9 @@ from .exa_agent import AGENT_EFFORTS
 from .exa_context import format_context_result
 from .exa_notifications import event_notification_route
 from .exa_search import SEARCH_CATEGORIES, SEARCH_TYPES, normalize_search_type
+from .exa_tasks import TaskNotFoundError
+
+_TASK_ID_RE = re.compile(r"^r-[0-9]{8}-[0-9]{4,}$")
 
 
 def build_search_tool_payload(data: dict) -> dict:
@@ -384,6 +388,7 @@ class ExaAgentSearchTool(FunctionTool):
             session, scene, message_id = event_notification_route(event)
             outcome = await service.create_task(
                 text,
+                created_by_llm=True,
                 notification_session=session,
                 notification_scene=scene,
                 notification_message_id=message_id,
@@ -412,3 +417,51 @@ class ExaAgentSearchTool(FunctionTool):
         if outcome.warning:
             payload["warning"] = outcome.warning
         return json.dumps(payload, ensure_ascii=False)
+
+
+@dataclass
+class ExaAgentStatusTool(FunctionTool):
+    plugin: Any = None
+    name: str = "exa-agent-status"
+    description: str = (
+        "Read the last locally archived status of an exa-agent-search task from "
+        "this session. Returns task_id and status, plus any final text or structured "
+        "output. Does not refresh the remote run or resend its notification."
+    )
+    parameters: dict = field(
+        default_factory=lambda: {
+            "type": "object",
+            "properties": {
+                "task_id": {
+                    "type": "string",
+                    "pattern": _TASK_ID_RE.pattern,
+                    "description": "Full local task ID returned by exa-agent-search.",
+                },
+            },
+            "required": ["task_id"],
+            "additionalProperties": False,
+        }
+    )
+
+    async def run(self, event: AstrMessageEvent, task_id: str = "") -> str:
+        from ..main import PLUGIN_NAME
+
+        if self.plugin is None:
+            return "Error: plugin_unavailable: plugin instance not initialized"
+        service = self.plugin._task_service
+        if service is None:
+            return "Error: agent_unavailable: Agent service not initialized"
+        if not isinstance(task_id, str) or not _TASK_ID_RE.fullmatch(task_id):
+            return "Error: invalid_request: use a full task_id, e.g. r-20260924-0001"
+        try:
+            payload = await service.archive.get_llm_task_status(
+                task_id, event.unified_msg_origin
+            )
+            return json.dumps(payload, ensure_ascii=False)
+        except TaskNotFoundError as exc:
+            return f"Error: task_not_found: {exc}"
+        except Exception:
+            from astrbot.api import logger
+
+            logger.exception(f"[{PLUGIN_NAME}] exa-agent-status archive lookup failed")
+            return "Error: internal: could not read the task archive"

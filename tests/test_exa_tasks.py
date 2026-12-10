@@ -305,6 +305,28 @@ class ExaTaskArchiveTests(unittest.IsolatedAsyncioTestCase):
             "pending",
         )
 
+    async def test_llm_lookup_requires_a_session_and_excludes_sdk_owners(self):
+        for session, owner in (("", ""), ("webchat:FriendMessage:room", "sdk")):
+            with self.subTest(session=session, owner=owner):
+                task = await self.archive.reserve_task(
+                    "ineligible",
+                    0,
+                    2,
+                    created_by_llm=True,
+                    owner_plugin_id=owner,
+                    notification_session=session,
+                )
+                with self.assertRaises(TaskNotFoundError):
+                    await self.archive.get_llm_task_status(task.task_id, session)
+
+    async def test_llm_lookup_does_not_create_a_missing_archive(self):
+        path = Path(self.temp_dir.name) / "missing" / "archive.sqlite3"
+        with self.assertRaises(sqlite3.OperationalError):
+            await TaskArchive(path).get_llm_task_status(
+                "r-20260924-0001", "webchat:FriendMessage:room"
+            )
+        self.assertFalse(path.parent.exists())
+
     async def test_migration_preserves_existing_notification_delivery_state(self):
         task = await self.archive.reserve_task(
             "v3 notification", 0, 1, notification_session="platform:GroupMessage:group"
@@ -314,6 +336,7 @@ class ExaTaskArchiveTests(unittest.IsolatedAsyncioTestCase):
         )
         await self.archive.claim_notification(task.task_id)
         with sqlite3.connect(self.archive.db_path) as connection:
+            connection.execute("ALTER TABLE tasks DROP COLUMN created_by_llm")
             connection.execute("ALTER TABLE tasks DROP COLUMN notification_text")
             connection.execute("ALTER TABLE tasks DROP COLUMN notification_text_offset")
             connection.execute("PRAGMA user_version=3")
@@ -326,6 +349,10 @@ class ExaTaskArchiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(restored.result_text, "original result")
         self.assertEqual(restored.notification_text, "")
         self.assertEqual(restored.notification_text_offset, 0)
+        with self.assertRaises(TaskNotFoundError):
+            await migrated.get_llm_task_status(
+                restored.task_id, restored.notification_session
+            )
 
     async def test_initialization_migrates_existing_archive_schema(self):
         old_path = Path(self.temp_dir.name) / "legacy.sqlite3"
@@ -362,7 +389,7 @@ class ExaTaskArchiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(restored.notification_text, "")
         self.assertEqual(restored.notification_text_offset, 0)
         with sqlite3.connect(old_path) as connection:
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 4)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 5)
 
 
 if __name__ == "__main__":
