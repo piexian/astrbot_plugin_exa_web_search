@@ -13,7 +13,6 @@ from unittest.mock import AsyncMock, patch
 
 from aiohttp import web
 from aiohttp.test_utils import TestServer
-
 from qq_notifications import check_delayed_qq
 
 REPO = Path(__file__).resolve().parents[2]
