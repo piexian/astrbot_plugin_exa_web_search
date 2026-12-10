@@ -11,7 +11,6 @@ from unittest.mock import Mock, patch
 
 from tests.exa_unit_support import FakeContext, PluginTestMixin
 
-
 SNAPSHOT_FIELDS = {
     "task_id",
     "run_id",

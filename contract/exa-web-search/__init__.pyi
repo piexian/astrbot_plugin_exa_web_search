@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from typing import Any, Protocol
 
-
 class ExaService(Protocol):
     """通过提供方的 Exa 账号搜索内容，并按调用插件归属管理付费研究任务。"""
 
