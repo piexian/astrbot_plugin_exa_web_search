@@ -149,6 +149,8 @@ class ExaTaskServiceTests(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self):
         await self.service.shutdown()
+        # 已取消的协程可能仍有 SQLite 操作在这个测试的线程池里收尾。
+        await asyncio.get_running_loop().shutdown_default_executor()
         self.temp_dir.cleanup()
 
     async def wait_for_status(self, task_id, status):
