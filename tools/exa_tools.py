@@ -7,6 +7,7 @@ from astrbot.api.event import AstrMessageEvent
 
 from .exa_agent import AGENT_EFFORTS
 from .exa_context import format_context_result
+from .exa_notifications import event_notification_route
 from .exa_search import SEARCH_CATEGORIES, SEARCH_TYPES, normalize_search_type
 
 
@@ -364,11 +365,7 @@ class ExaAgentSearchTool(FunctionTool):
         output_schema: object = None,
         continue_from: str = "",
     ) -> str:
-        from ..main import (
-            PLUGIN_NAME,
-            _notification_message_id,
-            _notification_scene,
-        )
+        from ..main import PLUGIN_NAME
         from .exa_tasks import ConcurrencyLimitError, TaskArchiveError
 
         plugin = self.plugin
@@ -384,11 +381,12 @@ class ExaAgentSearchTool(FunctionTool):
         if not text:
             return "Error: invalid_request: query must be a non-empty string"
         try:
+            session, scene, message_id = event_notification_route(event)
             outcome = await service.create_task(
                 text,
-                notification_session=event.unified_msg_origin,
-                notification_scene=_notification_scene(event),
-                notification_message_id=_notification_message_id(event),
+                notification_session=session,
+                notification_scene=scene,
+                notification_message_id=message_id,
                 effort=str(effort or "").strip(),
                 output_schema=output_schema,
                 previous_task_id=str(continue_from or "").strip(),

@@ -4,5 +4,5 @@ desc: 通过 Exa API 进行联网搜索，支持指令和 LLM Tool 调用。
 version: v1.2.1
 author: piexian
 repo: https://github.com/piexian/astrbot_plugin_exa_web_search
-astrbot_version: ">=4.9.2"
+astrbot_version: ">=4.30.4"
 support_platforms: []

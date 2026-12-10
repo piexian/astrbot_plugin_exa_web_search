@@ -1,50 +1,21 @@
-"""SDK v1 契约回归：公开门面、Main 生命周期与 Agent 归属。"""
+"""Exa 插件服务的注册、业务调用与任务归属回归。"""
 
 import asyncio
-import importlib
 import json
 import sqlite3
-import sys
 import tempfile
-import types
 import unittest
 from collections import deque
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import Mock, patch
 
-from tools.exa_agent import ExaAgentAPIError, RemoteAgentRun
-from tools.exa_tasks import TaskNotFoundError
-from tools.public_api import ExaPublicService, PluginServiceError, task_snapshot
-
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
-PACKAGE_ROOT = str(PROJECT_ROOT.parent)
-MODULE_NAME = "astrbot_plugin_exa_web_search.main"
-
-# 与 main.py 使用同一份模块实例，避免 tools 与包路径双导入产生两套类。
-if PACKAGE_ROOT not in sys.path:
-    sys.path.insert(0, PACKAGE_ROOT)
-
-
-def _load_main_module():
-    """安装替身并导入 main；模块级符号重绑到当前 main 的模块图。"""
-    _install_stubs()
-    module = importlib.import_module(MODULE_NAME)
-    public_api = importlib.import_module(
-        "astrbot_plugin_exa_web_search.tools.public_api"
-    )
-    exa_tasks = importlib.import_module("astrbot_plugin_exa_web_search.tools.exa_tasks")
-    exa_agent = importlib.import_module("astrbot_plugin_exa_web_search.tools.exa_agent")
-    globals().update(
-        ExaPublicService=public_api.ExaPublicService,
-        PluginServiceError=public_api.PluginServiceError,
-        task_snapshot=public_api.task_snapshot,
-        TaskNotFoundError=exa_tasks.TaskNotFoundError,
-        ExaAgentAPIError=exa_agent.ExaAgentAPIError,
-        RemoteAgentRun=exa_agent.RemoteAgentRun,
-    )
-    return module
-
+from tests.exa_unit_support import (
+    FakeContext,
+    FakeNotificationEvent,
+    PluginTestMixin,
+    active_message_event,
+)
 
 SNAPSHOT_FIELDS = {
     "task_id",
@@ -62,188 +33,9 @@ SNAPSHOT_FIELDS = {
 }
 
 
-class FakeLogger:
-    def __getattr__(self, _name):
-        return lambda *_args, **_kwargs: None
-
-
-class FakeStar:
-    def __init__(self, context):
-        self.context = context
-
-
-class FakeContext:
-    def __init__(self):
-        self.tools = []
-
-    def add_llm_tools(self, *tools):
-        self.tools.extend(tools)
-
-
-class FakeStarTools:
-    @classmethod
-    def get_data_dir(cls, _plugin_name=None):
-        return PROJECT_ROOT / ".test-data"
-
-
-class FakeFunctionTool:
-    pass
-
-
-class FakeMessageChain:
-    def __init__(self, chain=None):
-        self.chain = list(chain or [])
-
-
-class FakePlain:
-    def __init__(self, text):
-        self.text = text
-
-
-class FakeFile:
-    def __init__(self, name, file="", url=""):
-        self.name = name
-        self.file = file
-        self.url = url
-
-
-class FakeCommandGroup:
-    def __init__(self, name, parent=None):
-        self.command_name = name
-        self.parent = parent
-        self.permission_required = False
-        self.commands = {}
-
-    def command(self, name, **_kwargs):
-        def decorator(func):
-            func.__command_name__ = name
-            func.__command_parent__ = self.command_name
-            self.commands[name] = func
-            return func
-
-        return decorator
-
-
-class FakeFilter:
-    PermissionType = types.SimpleNamespace(ADMIN="admin")
-    CustomFilter = object
-
-    @staticmethod
-    def command(name, **_kwargs):
-        def decorator(func):
-            func.__command_name__ = name
-            return func
-
-        return decorator
-
-    @staticmethod
-    def command_group(name, **_kwargs):
-        def decorator(func):
-            return FakeCommandGroup(name)
-
-        return decorator
-
-    @staticmethod
-    def permission_type(_permission, **_kwargs):
-        def decorator(obj):
-            return obj
-
-        return decorator
-
-    @staticmethod
-    def custom_filter(_filter):
-        def decorator(func):
-            return func
-
-        return decorator
-
-
-def _module(name, **attributes):
-    value = types.ModuleType(name)
-    for key, item in attributes.items():
-        setattr(value, key, item)
-    return value
-
-
-class StubClientSession:
-    closed = False
-
-    def __init__(self, *_args, **_kwargs):
-        pass
-
-    async def close(self):
-        self.closed = True
-
-
-def _install_stubs():
-    aiohttp = _module(
-        "aiohttp",
-        ClientSession=StubClientSession,
-        ClientTimeout=type("ClientTimeout", (), {"__init__": lambda self, **_: None}),
-        ClientError=type("ClientError", (Exception,), {}),
-        ClientConnectionError=type("ClientConnectionError", (ConnectionError,), {}),
-    )
-    astrbot = _module("astrbot")
-    astrbot.__path__ = []
-    api = _module("astrbot.api", FunctionTool=FakeFunctionTool, logger=FakeLogger())
-    event = _module(
-        "astrbot.api.event",
-        AstrMessageEvent=object,
-        MessageChain=FakeMessageChain,
-        filter=FakeFilter(),
-    )
-    star = _module(
-        "astrbot.api.star",
-        Context=FakeContext,
-        Star=FakeStar,
-        StarTools=FakeStarTools,
-    )
-    components = _module(
-        "astrbot.api.message_components",
-        File=FakeFile,
-        Plain=FakePlain,
-    )
-    core = _module("astrbot.core")
-    core.__path__ = []
-    star_pkg = _module("astrbot.core.star")
-    star_pkg.__path__ = []
-    star_filter = _module("astrbot.core.star.filter")
-    star_filter.__path__ = []
-    command = _module("astrbot.core.star.filter.command", GreedyStr=str)
-    session_waiter = _module(
-        "astrbot.core.utils.session_waiter",
-        SessionController=object,
-        SessionFilter=object,
-        session_waiter=lambda *_args, **_kwargs: lambda func: func,
-    )
-    sys.modules.update(
-        {
-            "aiohttp": aiohttp,
-            "astrbot": astrbot,
-            "astrbot.api": api,
-            "astrbot.api.event": event,
-            "astrbot.api.star": star,
-            "astrbot.api.message_components": components,
-            "astrbot.core": core,
-            "astrbot.core.star": star_pkg,
-            "astrbot.core.star.filter": star_filter,
-            "astrbot.core.star.filter.command": command,
-            "astrbot.core.utils.session_waiter": session_waiter,
-        }
-    )
-    if PACKAGE_ROOT not in sys.path:
-        sys.path.insert(0, PACKAGE_ROOT)
-
-
-def tearDownModule():
-    for name in list(sys.modules):
-        if name == MODULE_NAME or name.startswith("astrbot_plugin_exa_web_search"):
-            sys.modules.pop(name, None)
-    if PACKAGE_ROOT in sys.path:
-        sys.path.remove(PACKAGE_ROOT)
-
-
 def remote(status="running", run_id="agent_run_1", text="", sources=None, cost=None):
+    from astrbot_plugin_exa_web_search.tools.exa_agent import RemoteAgentRun
+
     return RemoteAgentRun(
         run_id=run_id,
         status=status,
@@ -316,21 +108,6 @@ class FakeAgentClient:
         return self.cancel_response
 
 
-class FakeNotifyEvent:
-    def __init__(self, origin="qq_official:GroupMessage:group-1"):
-        self.unified_msg_origin = origin
-        self.message_obj = SimpleNamespace(
-            raw_message=SimpleNamespace(group_openid="group-1", channel_id=None),
-            message_id="msg-9",
-        )
-
-    def get_platform_name(self):
-        return "qq_official"
-
-    def is_private_chat(self):
-        return False
-
-
 class _JsonResponse:
     def __init__(self, status=200, body=None, headers=None):
         self.status = status
@@ -365,211 +142,149 @@ class _SearchSession:
         return _JsonResponse(status=self.status, body={"error": "rate limited"})
 
 
-class ServiceApiVersionTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.module = _load_main_module()
-
-    def test_same_facade_per_load(self):
-        plugin = self.module.ExaWebSearchPlugin(FakeContext(), {})
-        self.assertIsInstance(plugin.get_service(), ExaPublicService)
-        self.assertIs(plugin.get_service(), plugin.get_service(api_version=1))
-
-    def test_only_real_int_v1_is_accepted(self):
-        class DerivedVersion(int):
-            pass
-
-        plugin = self.module.ExaWebSearchPlugin(FakeContext(), {})
-        for bad in (True, False, 2, 0, "1", 1.0, None, DerivedVersion(1)):
-            with self.subTest(bad=bad):
-                with self.assertRaises(PluginServiceError) as caught:
-                    plugin.get_service(bad)
-                self.assertEqual(caught.exception.code, "unsupported_version")
-
-
-class _SdkTestBase(unittest.IsolatedAsyncioTestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.module = _load_main_module()
-
+class MainLifecycleTests(PluginTestMixin, unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        self.temp_dir = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp_dir.cleanup)
-        self.data_dir = Path(self.temp_dir.name)
+        data_dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.addAsyncCleanup(asyncio.get_running_loop().shutdown_default_executor)
+        self.enterContext(
+            patch.object(self.module.StarTools, "get_data_dir", return_value=data_dir)
+        )
         self.context = FakeContext()
         self.plugin = self.module.ExaWebSearchPlugin(
             self.context, {"exa_api_keys": ["key-zero"]}
         )
-        self.archive = self.module.TaskArchive(self.data_dir / "tasks.sqlite3", 10)
-        await self.archive.initialize()
-        self.client = FakeAgentClient()
-        self.notifications = []
-        self.service = self.module.AgentTaskService(
-            archive=self.archive,
-            client=self.client,
-            api_keys=["key-zero", "key-one"],
-            data_dir=self.data_dir,
-            poll_interval_seconds=0.001,
-            reconcile_retry_delay_seconds=0.001,
-            notification_sender=self.capture_notification,
-            notification_retry_delays=(0, 0),
-        )
-        await self.service.start()
-        self.plugin._task_service = self.service
-        self.facade = self.plugin.get_service(1)
+        self.addAsyncCleanup(self.plugin.terminate)
 
-    async def capture_notification(self, task, body):
-        self.notifications.append((task.task_id, task.notification_session, body))
-
-    async def asyncTearDown(self):
-        if self.client.hold_get is not None:
-            self.client.hold_get.set()
-        await self.service.shutdown()
-
-
-class MainLifecycleTests(_SdkTestBase):
-    async def asyncSetUp(self):
-        await super().asyncSetUp()
-        data_patch = patch.object(
-            self.module.StarTools, "get_data_dir", return_value=self.data_dir
-        )
-        data_patch.start()
-        self.addCleanup(data_patch.stop)
-
-    async def test_initialize_ready_and_terminate_closes_facade(self):
-        facade = self.facade
-        self.plugin._task_service = None
-        status = facade.get_status()
-        self.assertEqual(status["state"], "initializing")
-        self.assertFalse(status["ready"])
-        self.assertIsNone(status["reason"])
-        self.assertFalse(status["agent_ready"])
-        self.assertIs(self.plugin.get_service(1), facade)
-
+    async def initialize(self):
+        self.assertEqual(self.context.provided, [])
         await self.plugin.initialize()
-        self.assertIsNotNone(self.plugin._task_service)
-        status = facade.get_status()
-        self.assertTrue(status["ready"])
-        self.assertEqual(status["state"], "ready")
-        self.assertIsNone(status["reason"])
-        self.assertTrue(status["agent_ready"])
-        snapshot = await facade.wait_ready(timeout=1)
-        self.assertEqual(snapshot, facade.get_status())
+        (registration,) = self.context.provided
+        self.assertIsInstance(registration, tuple)
+        contract, implementation = registration
+        self.assertIs(contract, self.module.ExaService)
+        self.assertIsInstance(implementation, self.module.ExaPublicService)
+        return implementation
 
-        session = SimpleNamespace(closed=False, close=AsyncMock())
-        self.plugin._session = session
-        await self.plugin.terminate()
-        session.close.assert_awaited_once()
+    async def test_initialized_service_reports_ready(self):
+        service = await self.initialize()
+        status = {"state": "ready", "ready": True, "reason": None, "agent_ready": True}
+        self.assertEqual(await service.get_status(), status)
+        self.assertEqual(await service.wait_ready(timeout=0), status)
 
-        status = facade.get_status()
-        self.assertEqual(status["state"], "closed")
-        self.assertEqual(status["reason"], "service_closed")
-        self.assertFalse(status["ready"])
-        self.assertFalse(status["agent_ready"])
-        for coro in (
-            facade.search("q"),
-            facade.wait_ready(timeout=1),
-            facade.agent_create("p", "q"),
-        ):
-            with self.subTest(coro=type(coro).__qualname__):
-                with self.assertRaises(PluginServiceError) as caught:
-                    await coro
-                self.assertEqual(caught.exception.code, "service_closed")
-        # 旧门面不能被重新激活。
-        facade.mark_initialized()
-        self.assertEqual(facade.get_status()["state"], "closed")
-
-    async def test_new_plugin_instance_gets_fresh_facade(self):
-        await self.plugin.initialize()
-        old_id = self.facade.instance_id
-        await self.plugin.terminate()
-
-        plugin = self.module.ExaWebSearchPlugin(
-            FakeContext(), {"exa_api_keys": ["key-zero"]}
-        )
-        facade = plugin.get_service(1)
-        self.assertIsNot(facade, self.facade)
-        self.assertNotEqual(facade.instance_id, old_id)
-        facade.mark_initialized()
-        self.assertTrue(facade.get_status()["ready"])
-        await plugin.terminate()
-
-    async def test_agent_initialization_failure_keeps_root_ready(self):
-        self.plugin._task_service = None
-        with patch.object(
-            self.module.StarTools,
-            "get_data_dir",
-            side_effect=RuntimeError("data dir unavailable"),
-        ):
+    async def test_initialization_error_does_not_register(self):
+        error = RuntimeError("configuration unavailable")
+        self.plugin.config = Mock(spec=dict)
+        self.plugin.config.get.side_effect = error
+        with self.assertRaises(RuntimeError) as caught:
             await self.plugin.initialize()
-        self.assertIsNone(self.plugin._task_service)
-        status = self.facade.get_status()
-        self.assertTrue(status["ready"])
-        self.assertFalse(status["agent_ready"])
-        with self.assertRaises(PluginServiceError) as caught:
-            await self.facade.agent_create("p", "q")
-        self.assertEqual(caught.exception.code, "feature_disabled")
-        # Agent 未就绪不影响普通搜索。
-        self.plugin._get_session = lambda: _SearchSession({"results": [{"url": "x"}]})
-        results = await self.facade.search("q")
-        self.assertEqual(results, [{"url": "x"}])
+        self.assertIs(caught.exception, error)
+        self.assertEqual(self.context.provided, [])
 
-    async def test_missing_keys_reports_not_configured(self):
-        plugin = self.module.ExaWebSearchPlugin(FakeContext(), {})
-        facade = plugin.get_service(1)
-        await plugin.initialize()
-        status = facade.get_status()
+    async def test_provide_error_closes_initialized_resources(self):
+        error = RuntimeError("registration rejected")
+        self.context.service.provide = Mock(side_effect=error)
+        with self.assertRaises(RuntimeError) as caught:
+            await self.plugin.initialize()
+        self.assertIs(caught.exception, error)
+        self.context.service.provide.assert_called_once()
+        self.assertIsNone(self.plugin._task_service)
+        self.assertIsNone(self.plugin._session)
+
+    async def test_agent_initialization_failure_keeps_search_available(self):
+        with patch.object(
+            self.module.StarTools, "get_data_dir", side_effect=OSError("no data dir")
+        ):
+            service = await self.initialize()
+        self.assertFalse((await service.wait_ready(timeout=0))["agent_ready"])
+        with self.assertRaises(self.public_api.PluginServiceError) as caught:
+            await service.agent_create("owner", "q")
+        self.assertEqual(caught.exception.code, "feature_disabled")
+        self.plugin._get_session = lambda: _SearchSession({"results": [{"url": "x"}]})
+        self.assertEqual(await service.search("q"), [{"url": "x"}])
+
+    async def test_missing_keys_and_unavailable_agent_have_distinct_errors(self):
+        self.plugin.config["exa_api_keys"] = []
+        service = await self.initialize()
+        status = await service.get_status()
         self.assertEqual(status["state"], "unavailable")
         self.assertEqual(status["reason"], "not_configured")
         self.assertFalse(status["ready"])
         self.assertFalse(status["agent_ready"])
         with self.assertRaises(TimeoutError):
-            await facade.wait_ready(timeout=0.2)
-        with self.assertRaises(PluginServiceError) as caught:
-            await facade.search("q")
+            await service.wait_ready(timeout=0.01)
+        with self.assertRaises(self.public_api.PluginServiceError) as caught:
+            await service.search("q")
         self.assertEqual(caught.exception.code, "not_configured")
-        # 配置热更新保留同一门面，并即时反映到状态。
-        plugin.config["exa_api_keys"] = ["key-zero"]
-        status = facade.get_status()
-        self.assertTrue(status["ready"])
-        self.assertIsNone(status["reason"])
-        self.assertFalse(status["agent_ready"])
+        with self.assertRaises(self.public_api.PluginServiceError) as caught:
+            await service.agent_list("owner")
+        self.assertEqual(caught.exception.code, "feature_disabled")
 
-    async def test_status_and_capabilities_have_no_side_effects(self):
-        self.facade.mark_initialized()
+        waiter = asyncio.create_task(service.wait_ready(timeout=2))
+        await asyncio.sleep(0)
+        self.plugin.config["exa_api_keys"] = ["key-zero"]
+        self.assertTrue((await waiter)["ready"])
+        self.assertFalse((await service.get_status())["agent_ready"])
 
-        def _fail(*_args, **_kwargs):
-            raise AssertionError("status query must not touch runtime resources")
+    async def test_running_agent_manages_owned_task_after_search_keys_cleared(self):
+        client = FakeAgentClient()
+        client.get_responses.append(remote("running"))
+        client.cancel_response = remote("cancelled")
+        with patch.object(self.module, "ExaAgentClient", return_value=client):
+            service = await self.initialize()
+        archive = self.plugin._task_service.archive
+        task = await archive.reserve_task("existing", 0, 2, owner_plugin_id="owner")
+        task_id = task.task_id
+        await archive.update_task(task_id, status="running", run_id="agent_run_1")
 
-        self.plugin._get_session = _fail
-        self.plugin._task_service = SimpleNamespace(
-            archive=SimpleNamespace(capacity_status=AsyncMock(side_effect=_fail))
-        )
-        for _ in range(3):
-            status = self.facade.get_status()
-            self.assertTrue(status["ready"])
-            self.assertEqual(status["state"], "ready")
-            self.assertEqual(status["api_version"], 1)
-            self.assertTrue(status["instance_id"])
-            self.assertTrue(status["agent_ready"])
+        self.plugin.config["exa_api_keys"].clear()
+        status = await service.get_status()
+        self.assertFalse(status["ready"])
+        self.assertEqual(status["reason"], "not_configured")
+        self.assertTrue(status["agent_ready"])
+        listed = await service.agent_list("owner")
+        self.assertEqual([item["task_id"] for item in listed], [task_id])
+        refreshed = await service.agent_get("owner", task_id)
+        self.assertEqual(refreshed["remote_error"], "")
+        self.assertEqual(refreshed["task"]["status"], "running")
+        self.assertEqual(client.get_calls, [("agent_run_1", "key-zero")])
+        cancelled = await service.agent_cancel("owner", task_id)
+        self.assertEqual(cancelled["status"], "cancelled")
+        self.assertEqual(client.cancel_calls, [("agent_run_1", "key-zero")])
+        self.assertEqual((await archive.get_task(task_id)).status, "cancelled")
+
+    async def test_status_and_capabilities_have_no_io(self):
+        service = await self.initialize()
+        with (
+            patch.object(
+                self.plugin,
+                "_get_session",
+                side_effect=AssertionError("unexpected HTTP"),
+            ),
+            patch.object(
+                self.plugin._task_service.archive, "capacity_status"
+            ) as capacity,
+        ):
+            self.assertTrue((await service.get_status())["agent_ready"])
             self.assertEqual(
-                self.facade.capabilities(),
+                await service.capabilities(),
                 {
-                    "api_version": 1,
                     "features": [
                         "web.search",
                         "web.fetch",
                         "code.search",
                         "research.agent",
-                    ],
+                    ]
                 },
             )
-        self.plugin._task_service.archive.capacity_status.assert_not_awaited()
+            capacity.assert_not_awaited()
 
 
-class SdkSearchBusinessTests(_SdkTestBase):
-    async def asyncSetUp(self):
-        await super().asyncSetUp()
+class SearchBusinessTests(PluginTestMixin, unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.plugin = self.module.ExaWebSearchPlugin(
+            FakeContext(), {"exa_api_keys": ["key-zero"]}
+        )
+        self.facade = self.plugin._public_service
         self.facade.mark_initialized()
 
     def _attach_session(self, session):
@@ -622,6 +337,26 @@ class SdkSearchBusinessTests(_SdkTestBase):
         self.assertEqual(data["output"], {"content": "answer"})
         self.assertEqual(session.calls[0]["payload"]["outputSchema"], {"type": "text"})
 
+    async def test_search_accepts_json_schema_text_and_rejects_non_json_before_http(
+        self,
+    ):
+        session = _SearchSession()
+        self._attach_session(session)
+        await self.facade.search("q", output_schema='{"type":"text"}')
+        self.assertEqual(session.calls[0]["payload"]["outputSchema"], {"type": "text"})
+        for method in (self.facade.search, self.facade.search_response):
+            for schema in (
+                [],
+                "[]",
+                "{",
+                {"type": "text", "x": object()},
+                {"x": float("nan")},
+            ):
+                with self.subTest(method=method.__name__, schema=schema):
+                    with self.assertRaises(ValueError):
+                        await method("q", output_schema=schema)
+        self.assertEqual(len(session.calls), 1)
+
     async def test_search_does_not_wrap_command_retry(self):
         session = _SearchSession(status=429)
         self._attach_session(session)
@@ -659,26 +394,57 @@ class SdkSearchBusinessTests(_SdkTestBase):
         self.assertEqual(call["url"], "https://api.exa.ai/context")
         self.assertEqual(call["payload"]["tokensNum"], 500)
 
-    async def test_business_calls_rejected_before_initialize(self):
+    async def test_unconfigured_search_never_makes_requests(self):
         session = _SearchSession()
-        plugin = self.module.ExaWebSearchPlugin(
-            FakeContext(), {"exa_api_keys": ["key-zero"]}
-        )
-        plugin._get_session = lambda: session
-        facade = plugin.get_service(1)
-        for coro in (
-            facade.search("q"),
-            facade.fetch("https://a.example"),
-            facade.code_context("q"),
+        self._attach_session(session)
+        self.plugin.config["exa_api_keys"].clear()
+        for method in (
+            self.facade.search,
+            self.facade.search_response,
+            self.facade.fetch,
+            self.facade.code_context,
         ):
-            with self.subTest(coro=type(coro).__qualname__):
-                with self.assertRaises(PluginServiceError) as caught:
-                    await coro
-                self.assertEqual(caught.exception.code, "not_ready")
+            with self.subTest(method=method.__name__):
+                with self.assertRaises(self.public_api.PluginServiceError) as caught:
+                    await method("q")
+                self.assertEqual(caught.exception.code, "not_configured")
         self.assertEqual(session.calls, [])
 
 
-class SdkAgentFacadeTests(_SdkTestBase):
+class AgentBusinessTests(PluginTestMixin, unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
+        self.data_dir = Path(self.temp_dir.name)
+        self.context = FakeContext()
+        self.plugin = self.module.ExaWebSearchPlugin(
+            self.context, {"exa_api_keys": ["key-zero"]}
+        )
+        self.archive = self.module.TaskArchive(self.data_dir / "tasks.sqlite3", 10)
+        self.client = FakeAgentClient()
+        self.notifications = []
+        self.service = self.module.AgentTaskService(
+            archive=self.archive,
+            client=self.client,
+            api_keys=["key-zero", "key-one"],
+            data_dir=self.data_dir,
+            poll_interval_seconds=0.001,
+            reconcile_retry_delay_seconds=0.001,
+            notification_sender=self.capture_notification,
+            notification_retry_delays=(0, 0),
+        )
+        await self.service.start()
+        self.plugin._task_service = self.service
+        self.facade = self.plugin._public_service
+        self.facade.mark_initialized()
+
+    async def capture_notification(self, task, body):
+        self.notifications.append((task.task_id, task.notification_session, body))
+
+    async def asyncTearDown(self):
+        await self.service.shutdown()
+        await asyncio.get_running_loop().shutdown_default_executor()
+
     async def create_task(self, owner="owner-a", query="research", **kwargs):
         self.client.create_responses.append(remote("running", "agent_run_1"))
         return await self.facade.agent_create(owner, query, **kwargs)
@@ -710,29 +476,129 @@ class SdkAgentFacadeTests(_SdkTestBase):
         self.assertEqual(saved.status, "completed")
         self.assertEqual(self.notifications, [])
 
-    async def test_notify_requires_valid_event_before_any_charge(self):
-        for kwargs in (
-            {"notify": True},
-            {"notify": True, "event": None},
-            {"notify": True, "event": FakeNotifyEvent(origin="  ")},
-            {"notify": 1, "event": FakeNotifyEvent()},
+    async def test_qq_notification_persists_event_route_on_both_adapters(self):
+        cases = (
+            ("GroupMessage:sender_room", {"group_openid": "room"}, "group", "msg", {}),
+            ("GroupMessage:sender_room", {"group_openid": "room"}, "group", "", {}),
+            ("GroupMessage:sender_ch", {"channel_id": "ch"}, "channel", "ch-msg", {}),
+            (
+                "FriendMessage:user_id",
+                {"channel_id": "dm"},
+                "friend",
+                "dm-msg",
+                {"scene": "friend", "message_id": "dm-msg"},
+            ),
+        )
+        self.service.max_concurrency = 2 * len(cases)
+        self.client.hold_get = asyncio.Event()
+        for platform in ("qq_official", "qq_official_webhook"):
+            for index, (target, raw, scene, message_id, hints) in enumerate(cases):
+                with self.subTest(platform=platform, target=target, hints=hints):
+                    umo = f"instance:{target}"
+                    event = FakeNotificationEvent(
+                        umo, platform, raw=SimpleNamespace(**raw), message_id=message_id
+                    )
+                    self.client.create_responses.append(
+                        remote("running", f"{platform}-{index}")
+                    )
+                    with active_message_event(event):
+                        result = await self.facade.agent_create(
+                            "owner", "q", notification={"umo": umo, **hints}
+                        )
+                    saved = await self.archive.get_task(result["task"]["task_id"])
+                    self.assertEqual(saved.notification_session, umo)
+                    self.assertEqual(saved.notification_scene, scene)
+                    self.assertEqual(saved.notification_message_id, message_id)
+                    self.assertEqual(saved.notification_status, "pending")
+
+    async def test_active_agent_wakeup_can_only_create_without_notification(self):
+        umo = "matrix:FriendMessage:person"
+        wakeup = FakeNotificationEvent(umo, "matrix")
+        wakeup.event_kind = "agent_wakeup"
+        with (
+            active_message_event(wakeup),
+            patch.object(
+                self.archive, "reserve_task", wraps=self.archive.reserve_task
+            ) as reserve,
         ):
-            with self.subTest(kwargs=kwargs):
-                with self.assertRaises(PluginServiceError) as caught:
-                    await self.facade.agent_create("owner-a", "research", **kwargs)
-                self.assertEqual(caught.exception.code, "invalid_request")
+            with self.assertRaises(self.public_api.PluginServiceError) as caught:
+                await self.facade.agent_create("owner", "q", notification={"umo": umo})
+            self.assertEqual(caught.exception.code, "invalid_request")
+            reserve.assert_not_awaited()
+            self.assertEqual(self.client.create_calls, [])
+
+            self.client.create_responses.append(remote("completed", text="done"))
+            result = await self.facade.agent_create("owner", "q", notification=None)
+            reserve.assert_awaited_once()
+        saved = await self.archive.get_task(result["task"]["task_id"])
+        self.assertEqual(saved.status, "completed")
+        self.assertEqual(saved.notification_status, "disabled")
+        self.assertEqual(len(self.client.create_calls), 1)
+        self.assertEqual(self.notifications, [])
+
+    async def test_non_qq_notification_uses_only_the_active_umo(self):
+        umo = "matrix:OtherMessage:room:thread"
+        event = FakeNotificationEvent(umo, "matrix", message_id="not-a-qq-id")
+        with active_message_event(event):
+            with self.assertRaises(self.public_api.PluginServiceError) as caught:
+                await self.facade.agent_create(
+                    "owner", "q", notification={"umo": umo, "message_id": "not-a-qq-id"}
+                )
+            self.assertEqual(caught.exception.code, "invalid_request")
+            self.assertEqual(self.client.create_calls, [])
+            result = await self.create_task(
+                notification={"umo": umo, "scene": "", "message_id": ""}
+            )
+        saved = await self.archive.get_task(result["task"]["task_id"])
+        self.assertEqual(saved.notification_session, umo)
+        self.assertEqual(saved.notification_scene, "")
+        self.assertEqual(saved.notification_message_id, "")
+
+    async def test_invalid_qq_routes_never_reserve_or_charge(self):
+        umo = "bot:GroupMessage:member_room"
+        for platform in ("qq_official", "qq_official_webhook"):
+            for raw, message_id, hints in (
+                ({}, "msg", {"scene": "group"}),
+                ({"group_openid": "room", "channel_id": "room"}, "msg", {}),
+                ({"group_openid": "another"}, "msg", {}),
+                ({"group_openid": "room"}, "msg", {"scene": "channel"}),
+                ({"channel_id": "room"}, "msg", {"message_id": "forged"}),
+                ({"channel_id": "room"}, "", {"message_id": "caller-supplied"}),
+                ({"channel_id": "room"}, "", {}),
+            ):
+                event = FakeNotificationEvent(
+                    umo, platform, raw=SimpleNamespace(**raw), message_id=message_id
+                )
+                with (
+                    self.subTest(platform=platform, raw=raw, hints=hints),
+                    active_message_event(event),
+                    patch.object(
+                        self.archive, "reserve_task", wraps=self.archive.reserve_task
+                    ) as reserve,
+                ):
+                    with self.assertRaises(
+                        self.public_api.PluginServiceError
+                    ) as caught:
+                        await self.facade.agent_create(
+                            "owner", "q", notification={"umo": umo, **hints}
+                        )
+                    self.assertEqual(caught.exception.code, "invalid_request")
+                    reserve.assert_not_awaited()
         self.assertEqual(self.client.create_calls, [])
 
-    async def test_notify_with_event_reuses_notification_fields(self):
-        result = await self.create_task(
-            event=FakeNotifyEvent(),
-            notify=True,
+    async def test_agent_validates_schema_before_reservation(self):
+        with patch.object(
+            self.archive, "reserve_task", wraps=self.archive.reserve_task
+        ) as reserve:
+            for schema in ([], "[]", "{", {}, {"nested": {1, 2}}):
+                with self.subTest(schema=schema), self.assertRaises(ValueError):
+                    await self.facade.agent_create("owner", "q", output_schema=schema)
+            reserve.assert_not_awaited()
+        self.assertEqual(self.client.create_calls, [])
+        await self.create_task(output_schema='{"type":"object"}')
+        self.assertEqual(
+            self.client.create_calls[0][2]["output_schema"], {"type": "object"}
         )
-        saved = await self.archive.get_task(result["task"]["task_id"])
-        self.assertEqual(saved.notification_session, "qq_official:GroupMessage:group-1")
-        self.assertEqual(saved.notification_scene, "group")
-        self.assertEqual(saved.notification_message_id, "msg-9")
-        self.assertEqual(saved.notification_status, "pending")
 
     async def test_invalid_owner_and_query_rejected_before_charge(self):
         for plugin_id, query in (
@@ -744,20 +610,22 @@ class SdkAgentFacadeTests(_SdkTestBase):
             ("ok", None),
         ):
             with self.subTest(plugin_id=plugin_id, query=query):
-                with self.assertRaises(PluginServiceError) as caught:
+                with self.assertRaises(self.public_api.PluginServiceError) as caught:
                     await self.facade.agent_create(plugin_id, query)
                 self.assertEqual(caught.exception.code, "invalid_request")
         self.assertEqual(self.client.create_calls, [])
 
     async def test_get_and_cancel_require_full_task_id_and_ownership(self):
+        from astrbot_plugin_exa_web_search.tools.exa_tasks import TaskNotFoundError
+
         self.client.hold_get = asyncio.Event()
         result = await self.create_task(owner="owner-a")
         task_id = result["task"]["task_id"]
 
-        with self.assertRaises(PluginServiceError) as caught:
+        with self.assertRaises(self.public_api.PluginServiceError) as caught:
             await self.facade.agent_get("owner-b", task_id)
         self.assertEqual(caught.exception.code, "task_forbidden")
-        with self.assertRaises(PluginServiceError) as caught:
+        with self.assertRaises(self.public_api.PluginServiceError) as caught:
             await self.facade.agent_cancel("owner-b", task_id)
         self.assertEqual(caught.exception.code, "task_forbidden")
         self.assertEqual(self.client.cancel_calls, [])
@@ -777,19 +645,35 @@ class SdkAgentFacadeTests(_SdkTestBase):
                     if action == "get"
                     else self.facade.agent_cancel
                 )
-                with self.assertRaises(PluginServiceError) as caught:
+                with self.assertRaises(self.public_api.PluginServiceError) as caught:
                     await method("owner-a", command_task.task_id)
                 self.assertEqual(caught.exception.code, "task_forbidden")
         self.assertEqual(self.client.cancel_calls, [])
 
     async def test_agent_get_refreshes_and_reports_snapshot(self):
-        result = await self.create_task(owner="owner-a")
-        task_id = result["task"]["task_id"]
-        outcome = await self.facade.agent_get("owner-a", task_id)
+        # 直接预约本地记录，不启动会同时调用 get_run 的后台监视器。
+        task = await self.archive.reserve_task(
+            "research", 1, 2, owner_plugin_id="owner-a"
+        )
+        run_id = "run-on-demand"
+        await self.archive.update_task(task.task_id, status="running", run_id=run_id)
+        self.client.get_responses.append(
+            remote(
+                "completed",
+                run_id,
+                text="fresh result",
+                sources=[{"url": "https://example.org"}],
+            )
+        )
+
+        outcome = await self.facade.agent_get("owner-a", task.task_id)
+
+        self.assertEqual(self.client.get_calls, [(run_id, "key-one")])
         self.assertEqual(outcome["remote_error"], "")
         self.assertEqual(set(outcome["task"]), SNAPSHOT_FIELDS)
-        self.assertEqual(outcome["task"]["task_id"], task_id)
-        self.assertTrue(self.client.get_calls)
+        self.assertEqual(outcome["task"]["task_id"], task.task_id)
+        self.assertEqual(outcome["task"]["status"], "completed")
+        self.assertEqual(outcome["task"]["result"]["text"], "fresh result")
 
     async def test_agent_cancel_checks_ownership_before_network(self):
         self.client.hold_get = asyncio.Event()
@@ -830,7 +714,7 @@ class SdkAgentFacadeTests(_SdkTestBase):
             ("owner-a", "", "5"),
         ):
             with self.subTest(limit=limit, term=term):
-                with self.assertRaises(PluginServiceError) as caught:
+                with self.assertRaises(self.public_api.PluginServiceError) as caught:
                     await self.facade.agent_list(plugin_id, term, limit=limit)
                 self.assertEqual(caught.exception.code, "invalid_request")
         listed = await self.facade.agent_list("owner-a", "", limit=1)
@@ -849,6 +733,8 @@ class SdkAgentFacadeTests(_SdkTestBase):
         self.assertTrue(second["task"]["task_id"].startswith("r-"))
 
     async def test_unknown_create_outcome_keeps_task_and_warns(self):
+        from astrbot_plugin_exa_web_search.tools.exa_agent import ExaAgentAPIError
+
         self.client.create_responses.append(
             ExaAgentAPIError("timeout", outcome_uncertain=True)
         )
@@ -863,7 +749,7 @@ class SdkAgentFacadeTests(_SdkTestBase):
 
     async def test_facade_close_rejects_new_agent_requests(self):
         await self.facade.close()
-        status = self.facade.get_status()
+        status = await self.facade.get_status()
         self.assertEqual(status["state"], "closed")
         self.assertFalse(status["agent_ready"])
         for coro in (
@@ -871,16 +757,12 @@ class SdkAgentFacadeTests(_SdkTestBase):
             self.facade.agent_list("owner-a"),
         ):
             with self.subTest(coro=type(coro).__qualname__):
-                with self.assertRaises(PluginServiceError) as caught:
+                with self.assertRaises(self.public_api.PluginServiceError) as caught:
                     await coro
                 self.assertEqual(caught.exception.code, "service_closed")
 
 
-class LegacyArchiveMigrationTests(unittest.IsolatedAsyncioTestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.module = _load_main_module()
-
+class LegacyArchiveMigrationTests(PluginTestMixin, unittest.IsolatedAsyncioTestCase):
     async def test_owner_column_added_without_losing_old_records(self):
         temp_dir = tempfile.TemporaryDirectory()
         self.addCleanup(temp_dir.cleanup)
@@ -932,7 +814,7 @@ class LegacyArchiveMigrationTests(unittest.IsolatedAsyncioTestCase):
         archive = self.module.TaskArchive(Path(temp_dir.name) / "db.sqlite3", 10)
         await archive.initialize()
         task = await archive.reserve_task("q", 0, 2, owner_plugin_id="p/a")
-        snapshot = task_snapshot(task)
+        snapshot = self.public_api.task_snapshot(task)
         self.assertEqual(set(snapshot), SNAPSHOT_FIELDS)
 
 

@@ -1,83 +1,81 @@
-# 插件间调用（SDK v1）
+# 插件间服务调用
 
-SDK 与指令、LLM Tool 共用配置、Key 轮询、并发限制、预算和任务归档。使用 AstrBot 原生发现，不按安装目录导入本插件的类或异常。
+AstrBot 4.30.4 起，同一实例中的其他插件可以通过 `Context.service` 调用 Exa。提供方 ID 是 `piexian/astrbot_plugin_exa_web_search`，服务 ID 是 `exa-web-search`。服务与指令及 LLM 工具共用 Exa 配置、额度和任务归档。
 
-## 发现与状态
+## 获取服务
 
 ```python
-def get_exa_service(context):
-    meta = context.get_registered_star("astrbot_plugin_exa_web_search")
-    if meta is None:
-        raise RuntimeError("注册表中未发现 Exa，请检查安装与加载状态")
-    if not meta.activated:
-        raise RuntimeError("Exa 插件已禁用")
-    if meta.star_cls is None:
-        raise RuntimeError("Exa 插件尚无可调用实例")
-    getter = getattr(meta.star_cls, "get_service", None)
-    if not callable(getter):
-        raise RuntimeError("Exa 插件版本不支持 SDK，请升级")
-    return getter(api_version=1)
+from astrbot.api import logger
+from astrbot.api.star import ServiceUnavailableError
 
-service = get_exa_service(context)
-status = service.get_status()
-await service.wait_ready(timeout=5)
+
+async def search_with_exa(context, query):
+    try:
+        service = await context.service.require(
+            "piexian/astrbot_plugin_exa_web_search", "exa-web-search", timeout=5
+        )
+        return await service.search(query, num_results=5)
+    except ServiceUnavailableError as exc:
+        logger.warning("Exa 服务不可用：%s", exc)
+    except RuntimeError as exc:
+        if getattr(exc, "code", None) != "not_configured":
+            raise
+        logger.warning("Exa 未配置 API Key，跳过本次搜索")
+    return []
 ```
 
-不要在消费者的 `initialize()` 中等待依赖；在事件处理或后台业务中使用有界等待。注册表缺失不等于磁盘未安装。
+`require()` 等待服务注册，`timeout=0` 表示立即获取。`probe()` 只检查是否已注册。提供方重载后，旧句柄和已缓存的方法都会失效；下次调用应重新获取。不要在 `initialize()` 中等待尚未注册的服务。
 
-- `get_service` 同步返回本次加载的同一个门面，仅接受真正的整数 `1`，拒绝 bool。
-- `get_status()` 返回 `api_version/instance_id/state/ready/reason/agent_ready`；状态与能力查询不联网、不初始化客户端、不读取任务库、不输出配置或凭据。
-- `state` 为 `initializing/ready/unavailable/closing/closed`；`ready` 当且仅当状态为 `ready`。缺少 Key 时为 `unavailable/not_configured`。
-- `agent_ready` 单独反映任务子系统状态；Agent 初始化失败不影响普通搜索。就绪仅代表本地条件，不保证网络、权限或余额。
-- `capabilities()` 返回 `api_version=1` 与固定 `features=["web.search", "web.fetch", "code.search", "research.agent"]`。
-- `wait_ready` 成功返回状态快照；超时抛 `TimeoutError`，关闭时抛带 `code="service_closed"` 的 `RuntimeError` 子类。重载后旧门面永久失效，需重新发现。
+常驻组件可用 `@requires_services([ServiceRequirement("_exa", "piexian/astrbot_plugin_exa_web_search", "exa-web-search")])` 声明字段，再在消费方的 `initialize()` 中调用 `self.context.service.attach(component)`。AstrBot 会在服务上线或下线时注入或移除字段，调用可选的 `on_services_ready()` 和 `on_services_lost()`。必须依赖 Exa 的插件可在自己的 `metadata.yaml` 中声明提供方版本范围。见 [AstrBot 原生服务指南](https://github.com/AstrBotDevs/AstrBot/blob/v4.30.4/docs/zh/dev/star/guides/plugin-services.md)。
 
-## 搜索与内容
+完整签名见[服务契约](../service_protocol.py)。需要类型补全时，可将[存根](../contract/exa-web-search/__init__.pyi)复制到消费方的 `typings/exa_contract/__init__.pyi`，在 `TYPE_CHECKING` 中导入 `ExaService`。运行时不需要导入提供方的类或异常。
 
-```python
-results = await service.search("AstrBot 插件开发", num_results=5)
-pages = await service.fetch("https://example.org", max_characters=3000)
-context_data = await service.code_context("how to parse yaml", tokens_num="dynamic")
-```
+## 搜索与就绪状态
 
-| 方法 | 可选参数 | 返回 |
-|---|---|---|
-| `search(query, ...)` | `num_results/search_type/category/include_domains/exclude_domains/start_published_date/end_published_date/user_location/moderation/objective/system_prompt/output_schema/user_identifier/timeout` | 结果列表 |
-| `search_response(query, ...)` | 同 `search` | 完整响应字典（results/notices/output；`output_schema` 合成输出从这里取） |
-| `fetch(url, ...)` | `max_characters/max_age_hours/timeout` | 内容列表 |
-| `code_context(query, ...)` | `tokens_num/timeout` | 业务字典 |
+以下方法都需要 `await`。
 
-参数归一化沿用现有业务入口；SDK 不增加指令专用重试，费用由配置的 Exa 账号承担。
+| 方法 | 返回值与用途 |
+| --- | --- |
+| `get_status()` | 返回 `state`、`ready`、`reason` 和独立的 `agent_ready`。缺少 Key 时原生服务仍可获取，搜索状态为 `unavailable/not_configured`。 |
+| `wait_ready(timeout=5)` | 等待本地搜索配置就绪，返回同形状态。超时抛出 `TimeoutError`。它不等待 Agent，也不验证网络、权限或余额。 |
+| `capabilities()` | 返回 `features` 列表：`web.search`、`web.fetch`、`code.search`、`research.agent`。状态和能力查询不联网。 |
+| `search(query, ...)` | 返回搜索结果列表。 |
+| `search_response(query, ...)` | 接受与 `search` 相同的参数，返回含 `results` 和可选 `notices`、`output` 的完整响应。合成输出用此方法。 |
+| `fetch(url, *, max_characters=3000, max_age_hours=None, timeout=None)` | 返回提取的网页内容列表。 |
+| `code_context(query, *, tokens_num="dynamic", timeout=None)` | 返回代码上下文响应字典。 |
 
-## Exa Agent
+搜索支持条数、类型、分类、域名、日期、位置和内容筛选，以及 `objective`、`system_prompt`、`output_schema`、`user_identifier` 和 `timeout`。`output_schema` 可传 JSON 对象或其 JSON 文本。服务调用不会触发 `/exa` 指令的自动重试。
+
+## Agent 任务
 
 ```python
-outcome = await service.agent_create("my_plugin", "调研 Exa API 的最新能力")
+owner = "my-team/my-plugin"
+outcome = await service.agent_create(owner, "调研 Exa 的搜索能力")
 task_id = outcome["task"]["task_id"]
-found = await service.agent_get("my_plugin", task_id)
-tasks = await service.agent_list("my_plugin", limit=20)
-# 确需取消时：await service.agent_cancel("my_plugin", task_id)
+status = await service.agent_get(owner, task_id)
+tasks = await service.agent_list(owner, limit=20)
 ```
 
-| 方法 | 返回 |
-|---|---|
-| `agent_create(plugin_id, query, *, event=None, notify=False, effort="", output_schema=None, previous_task_id="")` | `{"task": snapshot, "warning": str}` |
-| `agent_get(plugin_id, task_id)` | `{"task": snapshot, "remote_error": str}` |
-| `agent_list(plugin_id, term="", *, limit=20)` | 快照列表，limit 为 1–100 的整数 |
-| `agent_cancel(plugin_id, task_id)` | 取消后的任务快照 |
+| 方法 | 返回值 |
+| --- | --- |
+| `agent_create(plugin_id, query, *, notification=None, effort="", output_schema=None, previous_task_id="")` | `{"task": snapshot, "warning": str}`；可续跑同一归属的已完成任务。 |
+| `agent_get(plugin_id, task_id)` | `{"task": snapshot, "remote_error": str}`。 |
+| `agent_list(plugin_id, term="", *, limit=20)` | 归属过滤后的快照列表，`limit` 为 1–100 的整数。 |
+| `agent_cancel(plugin_id, task_id)` | 取消后的任务快照。 |
 
-- `plugin_id` 必填、非空、最长 128 字符；仅用于协作归属，不是同进程恶意插件的鉴权边界。`query` 必须是非空字符串。
-- 归属在本地任务预约时写入，早于远端创建；查询、取消只接受完整本地任务号，先检查归属再访问远端。其他插件与旧指令任务均拒绝访问；指令仍可管理全部任务。
-- 已校验的任务若被并发清理，查询或取消会报任务不存在，不回退到另一个相同前缀的任务。
-- 列表在 SQL 限额前按归属过滤。快照仅含 `task_id/run_id/status/query/result/sources/cost/error/created_at/updated_at/completed_at/owner_plugin_id`，不含 Key 槽、指纹、通知会话或内部路径。
-- 默认不发通知。`notify=True` 必须传入有效的 `AstrMessageEvent` 和非空会话标识；参数错误在收费创建前拒绝。通知复用现有 UMO、场景与 message_id。
-- 创建结果未知时仍返回本地任务号及 warning，由原任务服务继续核对；不会自动重建。调用方取消或超时后先按归属查询任务，不直接再次创建。
-- 所有归属与指令共享并发和预算。未完成任务可在插件重新加载后沿用原恢复流程继续核对。
+`plugin_id` 是调用方声明的归属标识，最长 128 个字符，不是同进程鉴权凭据。已有调用方应继续使用原标识，以便管理历史任务。查询和取消只接受完整本地任务号，先核对归属再访问远端；指令任务不能通过插件服务管理。所有归属共享并发上限和预算。
 
-## 错误与兼容
+创建默认不发通知，也不要求有消息事件。需要通知时，在当前消息处理函数里传 `notification={"umo": event.unified_msg_origin}`。服务只向这条消息的会话发送；如果目标不匹配、事件已结束或 QQ 路由信息不足，会在预约和收费前报 `invalid_request`。
 
-基础错误为带 `.code` 的 `RuntimeError` 子类：`unsupported_version`、`not_ready`、`not_configured`、`service_closed`、`feature_disabled`、`invalid_request`、`task_forbidden`。其中 `feature_disabled` 表示 Agent 子系统未初始化成功；原有 API、参数、并发上限及任务不存在等业务异常保持原语义。
+QQ 官方和 Webhook 的群、频道、私聊场景及所需消息 ID 会从事件保存。调用方不用填写 `scene` 或 `message_id`，非空提示只用于核对。旧任务如果缺少区分群与频道的路由信息，通知重试耗尽后记为 `failed`，任务结果仍可查询。
 
-卸载先拒绝新请求，再等待已受理请求按底层超时结束并清理资源；关闭中断后旧门面也不会恢复。消费者不得关闭共享服务或资源。
+远端创建结果未知时会保留本地任务号并返回 `warning`。调用方应查询已有任务，不要直接重建。
 
-首次加载新代码会为原 SQLite 表添加 `owner_plugin_id TEXT NOT NULL DEFAULT ''`，保留旧记录及历史字段。旧任务归属为空；回退旧代码可保留新增列，无需还原整个任务库。
+快照只包含 `task_id`、`run_id`、`status`、`query`、`result`、`sources`、`cost`、`error`、`created_at`、`updated_at`、`completed_at` 和 `owner_plugin_id`。
+
+## 从 SDK v1 迁移
+
+- 把 `get_registered_star(...).star_cls.get_service(1)` 换成 `await context.service.require(...)`。新句柄不提供版本协商、`api_version` 或 `instance_id`。
+- 把同步的 `get_status()` 和 `capabilities()` 改为异步调用。服务离线或旧句柄失效时捕获 AstrBot 的 `ServiceUnavailableError`。
+- 把 `agent_create(..., notify=True, event=event)` 换成 `agent_create(..., notification={"umo": event.unified_msg_origin})`。任务库和归属标识不需要迁移。
+- 业务错误保留 `.code`，包括 `not_configured`、`feature_disabled`、`invalid_request`、`task_forbidden` 和等待就绪期间关闭的 `service_closed`；上游 API 错误、参数错误、并发上限和任务不存在仍沿用原业务异常。

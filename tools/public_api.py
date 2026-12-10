@@ -1,19 +1,19 @@
-"""SDK v1 公开门面：把 Exa 搜索与 Agent 任务暴露给其他插件。
-
-发现方式由消费者通过 context.get_registered_star 调用 Main.get_service 完成；
-门面只暴露具名方法，不透传插件实例、HTTP 客户端或配置。
-"""
+"""Exa 插件服务的业务实现与请求排空。"""
 
 from __future__ import annotations
 
 import asyncio
+import json
+import math
 import time
-import uuid
 from copy import deepcopy
 from functools import wraps
 from typing import TYPE_CHECKING, Any
 
-from .exa_tasks import TaskNotFoundError
+from astrbot.core.platform.astr_message_event import current_message_event
+
+from ..service_protocol import ExaService
+from .exa_notifications import NotificationRouteError, event_notification_route
 
 if TYPE_CHECKING:
     from ..main import ExaWebSearchPlugin
@@ -25,13 +25,12 @@ _MAX_TASK_ID_LENGTH = 128
 __all__ = [
     "ExaPublicService",
     "PluginServiceError",
-    "TaskNotFoundError",
     "task_snapshot",
 ]
 
 
 class PluginServiceError(RuntimeError):
-    """SDK v1 服务错误；code 为稳定错误码。"""
+    """Exa 业务服务错误，code 供调用方判断原因。"""
 
     def __init__(self, code: str, message: str):
         self.code = code
@@ -41,6 +40,8 @@ class PluginServiceError(RuntimeError):
 def _submission(function):
     @wraps(function)
     async def call(self, *args, **kwargs):
+        if self._closing.is_set():
+            raise PluginServiceError("service_closed", "Exa 服务已经停止接收请求")
         completed = asyncio.Event()
         self._submissions.add(completed)
         try:
@@ -72,6 +73,21 @@ def _task_id(value: object) -> str:
     return text
 
 
+def _output_schema(value: dict[str, Any] | str | None) -> dict[str, Any] | None:
+    """在付费请求前将 schema 转为独立的 JSON 对象。"""
+    if value is None:
+        return None
+    try:
+        schema = json.loads(value) if isinstance(value, str) else value
+        if not isinstance(schema, dict):
+            raise TypeError("output_schema 根节点不是对象")
+        return json.loads(json.dumps(schema, allow_nan=False))
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise ValueError(
+            "output_schema 必须是可序列化的 JSON 对象或其 JSON 文本"
+        ) from exc
+
+
 def task_snapshot(task) -> dict[str, Any]:
     """把 TaskRecord 转成白名单快照，不包含 Key 槽位、指纹、通知会话或路径。"""
     return {
@@ -90,42 +106,25 @@ def task_snapshot(task) -> dict[str, Any]:
     }
 
 
-class ExaPublicService:
-    """同进程公开服务；同次插件加载返回同一实例。"""
-
-    api_version = 1
-
-    # SDK v1 固定能力标识：声明实现支持的能力，不代表账号权限或当前可执行。
-    features = ("web.search", "web.fetch", "code.search", "research.agent")
+class ExaPublicService(ExaService):
+    """执行搜索和归属任务，并跟踪已受理的调用。"""
 
     def __init__(self, plugin: ExaWebSearchPlugin):
         self._plugin = plugin
-        self.instance_id = uuid.uuid4().hex
         self._initialized = False
-        self._closing = False
+        self._closing = asyncio.Event()
         self._closed = False
         self._submissions: set[asyncio.Event] = set()
 
-    # ---- 生命周期与状态 ------------------------------------------------
-
-    def for_api_version(self, api_version: int = 1) -> ExaPublicService:
-        """按 SDK 约定协商版本并返回当前服务；只接受真正的 int 1。"""
-        if type(api_version) is not int or api_version != 1:
-            raise PluginServiceError(
-                "unsupported_version", "仅支持 Exa 插件服务接口 v1"
-            )
-        return self
-
     def mark_initialized(self) -> None:
-        """Main.initialize 结束后调用；已关闭的旧门面不会被重新激活。"""
-        if not self._closed:
-            self._initialized = True
+        """在注册前标记搜索初始化完成。"""
+        self._initialized = True
 
     async def close(self) -> None:
-        """第一时间拒绝新请求，等待在途请求结束后永久关闭。"""
-        self._closing = True
+        """唤醒就绪等待者，等待已受理的请求退出。"""
+        self._closing.set()
         try:
-            await asyncio.gather(*(event.wait() for event in list(self._submissions)))
+            await asyncio.gather(*(event.wait() for event in self._submissions))
         finally:
             self._closed = True
 
@@ -136,54 +135,57 @@ class ExaPublicService:
             return False
         return any(isinstance(key, str) and key.strip() for key in keys)
 
-    def get_status(self) -> dict[str, Any]:
-        """本地、无网络与文件副作用的快照；关闭后仍可查询。"""
-        state, reason = "initializing", None
+    def _status(self) -> dict[str, Any]:
         if self._closed:
             state, reason = "closed", "service_closed"
-        elif self._closing:
+        elif self._closing.is_set():
             state, reason = "closing", "service_closed"
-        elif self._initialized:
-            if self._has_api_keys():
-                state = "ready"
-            else:
-                state, reason = "unavailable", "not_configured"
+        elif not self._initialized:
+            state, reason = "initializing", None
+        elif not self._has_api_keys():
+            state, reason = "unavailable", "not_configured"
+        else:
+            state, reason = "ready", None
         return {
-            "api_version": self.api_version,
-            "instance_id": self.instance_id,
             "state": state,
             "ready": state == "ready",
             "reason": reason,
-            "agent_ready": self._agent_ready(),
+            "agent_ready": (
+                self._plugin._task_service is not None and not self._closing.is_set()
+            ),
         }
 
-    def _agent_ready(self) -> bool:
-        """根搜索就绪不依赖 Agent 初始化成功，两者在此显式分离。"""
-        if self._closing or self._closed:
-            return False
-        return self._plugin._task_service is not None
+    async def get_status(self) -> dict[str, Any]:
+        return self._status()
 
-    def capabilities(self) -> dict[str, Any]:
-        return {"api_version": self.api_version, "features": list(self.features)}
+    async def capabilities(self) -> dict[str, list[str]]:
+        return {
+            "features": ["web.search", "web.fetch", "code.search", "research.agent"]
+        }
 
+    @_submission
     async def wait_ready(self, timeout: float | None = None) -> dict[str, Any]:
-        """等待根服务就绪；成功返回 get_status 同形快照。"""
-        deadline = None if timeout is None else time.monotonic() + float(timeout)
+        """等待本地搜索就绪或插件卸载。"""
+        if timeout is not None and (not math.isfinite(timeout) or timeout < 0):
+            raise ValueError("timeout 必须是非负有限秒数或 None")
+        deadline = None if timeout is None else time.monotonic() + timeout
         while True:
-            status = self.get_status()
+            status = self._status()
             if status["ready"]:
                 return status
-            if status["state"] in {"closing", "closed"}:
-                raise PluginServiceError("service_closed", "服务实例已关闭，请重新获取")
+            if self._closing.is_set():
+                raise PluginServiceError("service_closed", "Exa 服务已经停止接收请求")
             remaining = None if deadline is None else deadline - time.monotonic()
             if remaining is not None and remaining <= 0:
-                raise TimeoutError("wait_ready 超时：Exa 插件服务仍未就绪")
-            await asyncio.sleep(0.1 if remaining is None else min(0.1, remaining))
+                raise TimeoutError("wait_ready 超时：Exa 搜索仍未就绪")
+            delay = 0.1 if remaining is None else min(0.1, remaining)
+            try:
+                await asyncio.wait_for(self._closing.wait(), timeout=delay)
+            except TimeoutError:
+                continue
 
     def _require_ready(self) -> None:
-        status = self.get_status()
-        if status["state"] in {"closing", "closed"}:
-            raise PluginServiceError("service_closed", "服务实例已关闭，请重新获取")
+        status = self._status()
         if not status["ready"]:
             raise PluginServiceError(
                 status["reason"] or "not_ready",
@@ -191,8 +193,6 @@ class ExaPublicService:
             )
 
     def _require_agent(self) -> AgentTaskService:
-        if self._closing or self._closed:
-            raise PluginServiceError("service_closed", "服务实例已关闭，请重新获取")
         service = self._plugin._task_service
         if service is None:
             raise PluginServiceError(
@@ -218,7 +218,7 @@ class ExaPublicService:
         moderation: bool | None = None,
         objective: str = "",
         system_prompt: str = "",
-        output_schema: object = None,
+        output_schema: dict[str, Any] | str | None = None,
         user_identifier: str = "",
         timeout: int | None = None,
     ) -> list[dict[str, Any]]:
@@ -237,7 +237,7 @@ class ExaPublicService:
             moderation=moderation,
             objective=objective,
             system_prompt=system_prompt,
-            output_schema=output_schema,
+            output_schema=_output_schema(output_schema),
             user_identifier=user_identifier,
             timeout=timeout,
         )
@@ -258,7 +258,7 @@ class ExaPublicService:
         moderation: bool | None = None,
         objective: str = "",
         system_prompt: str = "",
-        output_schema: object = None,
+        output_schema: dict[str, Any] | str | None = None,
         user_identifier: str = "",
         timeout: int | None = None,
     ) -> dict[str, Any]:
@@ -277,7 +277,7 @@ class ExaPublicService:
             moderation=moderation,
             objective=objective,
             system_prompt=system_prompt,
-            output_schema=output_schema,
+            output_schema=_output_schema(output_schema),
             user_identifier=user_identifier,
             timeout=timeout,
         )
@@ -317,20 +317,54 @@ class ExaPublicService:
     # ---- Agent 任务 ----------------------------------------------------
 
     @staticmethod
-    def _notification_fields(event) -> tuple[str, str, str]:
-        from ..main import (
-            AstrMessageEvent,
-            _notification_message_id,
-            _notification_scene,
-        )
-
-        origin = str(getattr(event, "unified_msg_origin", "") or "").strip()
-        parts = origin.split(":", 2)
-        if not isinstance(event, AstrMessageEvent) or len(parts) != 3 or not all(parts):
+    def _notification_fields(
+        notification: dict[str, str] | None,
+    ) -> tuple[str, str, str]:
+        if notification is None:
+            return "", "", ""
+        if not isinstance(notification, dict):
             raise PluginServiceError(
-                "invalid_request", "notify=True 时必须传入有效的 AstrMessageEvent"
+                "invalid_request", "notification 必须是字典或 None"
             )
-        return origin, _notification_scene(event), _notification_message_id(event)
+        for field, value in notification.items():
+            if field not in ("umo", "scene", "message_id"):
+                raise PluginServiceError(
+                    "invalid_request", "notification 只接受 umo、scene 和 message_id"
+                )
+            if (
+                not isinstance(value, str)
+                or not value.isprintable()
+                or value != value.strip()
+            ):
+                raise PluginServiceError(
+                    "invalid_request",
+                    f"notification.{field} 必须是不带首尾空白的可打印字符串",
+                )
+
+        event = current_message_event.get()
+        if (
+            event is None
+            or not event._execution_active
+            or event.event_kind != "message"
+        ):
+            raise PluginServiceError(
+                "invalid_request", "指定通知目标需要当前活动的入站消息事件"
+            )
+        if notification.get("umo") != event.unified_msg_origin:
+            raise PluginServiceError(
+                "invalid_request", "notification.umo 必须与当前活动事件的 UMO 完全一致"
+            )
+        try:
+            umo, scene, message_id = event_notification_route(event)
+        except NotificationRouteError as exc:
+            raise PluginServiceError("invalid_request", str(exc)) from exc
+        for field, actual in (("scene", scene), ("message_id", message_id)):
+            hint = notification.get(field)
+            if hint and hint != actual:
+                raise PluginServiceError(
+                    "invalid_request", f"notification.{field} 与当前事件不符"
+                )
+        return umo, scene, message_id
 
     @_submission
     async def agent_create(
@@ -338,28 +372,17 @@ class ExaPublicService:
         plugin_id: str,
         query: str,
         *,
-        event=None,
-        notify: bool = False,
+        notification: dict[str, str] | None = None,
         effort: str = "",
-        output_schema: dict[str, Any] | None = None,
+        output_schema: dict[str, Any] | str | None = None,
         previous_task_id: str = "",
     ) -> dict[str, Any]:
-        """创建 Agent 任务；归属在本地预约时落盘，先于任何收费远端请求。
-
-        默认不发通知；notify=True 时必须传入有效 AstrMessageEvent。
-        返回 {"task": 快照, "warning": 提示}；创建结果未知时 task 仍携带
-        本地 task_id，由插件后台核对，不会自动重建。
-        """
+        """校验调用参数后，按 plugin_id 预约并创建付费任务。"""
         owner = _owner_id(plugin_id)
         if not isinstance(query, str) or not query.strip():
             raise PluginServiceError("invalid_request", "query 必须是非空字符串")
         text = query.strip()
-        if type(notify) is not bool:
-            raise PluginServiceError("invalid_request", "notify 必须是布尔值")
-        if notify:
-            session, scene, message_id = self._notification_fields(event)
-        else:
-            session = scene = message_id = ""
+        session, scene, message_id = self._notification_fields(notification)
         service = self._require_agent()
         outcome = await service.create_task(
             text,
@@ -368,7 +391,7 @@ class ExaPublicService:
             notification_scene=scene,
             notification_message_id=message_id,
             effort=str(effort or "").strip(),
-            output_schema=output_schema,
+            output_schema=_output_schema(output_schema),
             previous_task_id=str(previous_task_id or "").strip(),
         )
         return {"task": task_snapshot(outcome.task), "warning": outcome.warning}
