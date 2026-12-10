@@ -16,8 +16,12 @@ async def search_with_exa(context, query):
         )
         return await service.search(query, num_results=5)
     except ServiceUnavailableError as exc:
-        logger.warning("跳过本次 Exa 搜索：%s", exc)
-        return []
+        logger.warning("Exa 服务不可用：%s", exc)
+    except RuntimeError as exc:
+        if getattr(exc, "code", None) != "not_configured":
+            raise
+        logger.warning("Exa 未配置 API Key，跳过本次搜索")
+    return []
 ```
 
 `require()` 等待服务注册，`timeout=0` 表示立即获取。`probe()` 只检查是否已注册。提供方重载后，旧句柄和已缓存的方法都会失效；下次调用应重新获取。不要在 `initialize()` 中等待尚未注册的服务。

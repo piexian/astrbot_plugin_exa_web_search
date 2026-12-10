@@ -564,13 +564,29 @@ class AgentBusinessTests(PluginTestMixin, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.client.cancel_calls, [])
 
     async def test_agent_get_refreshes_and_reports_snapshot(self):
-        result = await self.create_task(owner="owner-a")
-        task_id = result["task"]["task_id"]
-        outcome = await self.facade.agent_get("owner-a", task_id)
+        # 直接预约本地记录，不启动会同时调用 get_run 的后台监视器。
+        task = await self.archive.reserve_task(
+            "research", 1, 2, owner_plugin_id="owner-a"
+        )
+        run_id = "run-on-demand"
+        await self.archive.update_task(task.task_id, status="running", run_id=run_id)
+        self.client.get_responses.append(
+            remote(
+                "completed",
+                run_id,
+                text="fresh result",
+                sources=[{"url": "https://example.org"}],
+            )
+        )
+
+        outcome = await self.facade.agent_get("owner-a", task.task_id)
+
+        self.assertEqual(self.client.get_calls, [(run_id, "key-one")])
         self.assertEqual(outcome["remote_error"], "")
         self.assertEqual(set(outcome["task"]), SNAPSHOT_FIELDS)
-        self.assertEqual(outcome["task"]["task_id"], task_id)
-        self.assertTrue(self.client.get_calls)
+        self.assertEqual(outcome["task"]["task_id"], task.task_id)
+        self.assertEqual(outcome["task"]["status"], "completed")
+        self.assertEqual(outcome["task"]["result"]["text"], "fresh result")
 
     async def test_agent_cancel_checks_ownership_before_network(self):
         self.client.hold_get = asyncio.Event()
