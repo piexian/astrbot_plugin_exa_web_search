@@ -1,9 +1,6 @@
 import asyncio
-import importlib
 import inspect
-import sys
 import tempfile
-import types
 import unittest
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
@@ -12,197 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from tools.exa_tasks import CapacityStatus, TaskRecord
-
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
-PACKAGE_ROOT = str(PROJECT_ROOT.parent)
-MODULE_NAME = "astrbot_plugin_exa_web_search.main"
-
-
-class FakeLogger:
-    def __getattr__(self, _name):
-        return lambda *_args, **_kwargs: None
-
-
-class FakeStar:
-    def __init__(self, context):
-        self.context = context
-
-
-class FakeContext:
-    def __init__(self):
-        self.tools = []
-
-    def add_llm_tools(self, *tools):
-        self.tools.extend(tools)
-
-
-class FakeStarTools:
-    @classmethod
-    def get_data_dir(cls, _plugin_name=None):
-        return PROJECT_ROOT / ".test-data"
-
-
-class FakeFunctionTool:
-    pass
-
-
-class FakeMessageChain:
-    def __init__(self, chain=None):
-        self.chain = list(chain or [])
-
-    def message(self, text):
-        self.chain.append(text)
-        return self
-
-
-class FakePlain:
-    def __init__(self, text):
-        self.text = text
-
-
-class FakeFile:
-    def __init__(self, name, file="", url=""):
-        self.name = name
-        self.file = file
-        self.url = url
-
-
-class FakeCommandGroup:
-    def __init__(self, name, parent=None):
-        self.command_name = name
-        self.parent = parent
-        self.permission_required = False
-        self.commands = {}
-
-    def command(self, name, **_kwargs):
-        def decorator(func):
-            func.__command_name__ = name
-            func.__command_parent__ = self.command_name
-            self.commands[name] = func
-            return func
-
-        return decorator
-
-    def group(self, name, **_kwargs):
-        return FakeCommandGroup(name, parent=self)
-
-
-class FakeFilter:
-    PermissionType = types.SimpleNamespace(ADMIN="admin")
-    CustomFilter = object
-
-    @staticmethod
-    def command(name, **_kwargs):
-        def decorator(func):
-            func.__command_name__ = name
-            return func
-
-        return decorator
-
-    @staticmethod
-    def command_group(name, **_kwargs):
-        def decorator(func):
-            group = FakeCommandGroup(name)
-            group.permission_required = getattr(func, "__admin_only__", False)
-            return group
-
-        return decorator
-
-    @staticmethod
-    def permission_type(permission, **_kwargs):
-        def decorator(obj):
-            obj.__admin_only__ = permission == "admin"
-            return obj
-
-        return decorator
-
-    @staticmethod
-    def custom_filter(_filter):
-        def decorator(func):
-            return func
-
-        return decorator
-
-
-def _module(name, **attributes):
-    value = types.ModuleType(name)
-    for key, item in attributes.items():
-        setattr(value, key, item)
-    return value
-
-
-def _install_stubs():
-    aiohttp = _module(
-        "aiohttp",
-        ClientSession=type("ClientSession", (), {"closed": False}),
-        ClientTimeout=type("ClientTimeout", (), {"__init__": lambda self, **_: None}),
-        ClientError=type("ClientError", (Exception,), {}),
-        ClientConnectionError=type("ClientConnectionError", (ConnectionError,), {}),
-    )
-    astrbot = _module("astrbot")
-    astrbot.__path__ = []
-    api = _module(
-        "astrbot.api",
-        FunctionTool=FakeFunctionTool,
-        logger=FakeLogger(),
-    )
-    event = _module(
-        "astrbot.api.event",
-        AstrMessageEvent=object,
-        MessageChain=FakeMessageChain,
-        filter=FakeFilter(),
-    )
-    star = _module(
-        "astrbot.api.star",
-        Context=FakeContext,
-        Star=FakeStar,
-        StarTools=FakeStarTools,
-    )
-    components = _module(
-        "astrbot.api.message_components",
-        File=FakeFile,
-        Plain=FakePlain,
-    )
-    core = _module("astrbot.core")
-    core.__path__ = []
-    star_pkg = _module("astrbot.core.star")
-    star_pkg.__path__ = []
-    star_filter = _module("astrbot.core.star.filter")
-    star_filter.__path__ = []
-    command = _module("astrbot.core.star.filter.command", GreedyStr=str)
-    session_waiter = _module(
-        "astrbot.core.utils.session_waiter",
-        SessionController=object,
-        SessionFilter=object,
-        session_waiter=lambda *_args, **_kwargs: lambda func: func,
-    )
-
-    stubs = {
-        "aiohttp": aiohttp,
-        "astrbot": astrbot,
-        "astrbot.api": api,
-        "astrbot.api.event": event,
-        "astrbot.api.star": star,
-        "astrbot.api.message_components": components,
-        "astrbot.core": core,
-        "astrbot.core.star": star_pkg,
-        "astrbot.core.star.filter": star_filter,
-        "astrbot.core.star.filter.command": command,
-        "astrbot.core.utils.session_waiter": session_waiter,
-    }
-    sys.modules.update(stubs)
-    if PACKAGE_ROOT not in sys.path:
-        sys.path.insert(0, PACKAGE_ROOT)
-    return stubs
-
-
-def tearDownModule():
-    for name in list(sys.modules):
-        if name == MODULE_NAME or name.startswith("astrbot_plugin_exa_web_search"):
-            sys.modules.pop(name, None)
-    if PACKAGE_ROOT in sys.path:
-        sys.path.remove(PACKAGE_ROOT)
+from tests.exa_unit_support import FakeContext, FakeFile, FakePlain, PluginTestMixin
 
 
 class FakeController:
@@ -266,6 +73,8 @@ class FakePreviewService:
 
 class FakeStatsService:
     async def get_task(self, task_id):
+        from astrbot_plugin_exa_web_search.tools.exa_tasks import TaskRecord
+
         task = TaskRecord(
             task_id=task_id,
             run_id="agent_run_1",
@@ -280,18 +89,15 @@ class FakeStatsService:
         return SimpleNamespace(task=task, remote_error="")
 
     async def capacity_status(self):
+        from astrbot_plugin_exa_web_search.tools.exa_tasks import CapacityStatus
+
         return CapacityStatus(0, 100 * 1024 * 1024)
 
     async def last_cleanup(self):
         return None
 
 
-class ExaCommandRegistrationTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        _install_stubs()
-        cls.module = importlib.import_module(MODULE_NAME)
-
+class ExaCommandRegistrationTests(PluginTestMixin, unittest.TestCase):
     def test_admin_group_and_every_subcommand_are_registered(self):
         group = self.module.ExaWebSearchPlugin.exa_admin_group
         self.assertEqual(group.command_name, "exa")
@@ -320,12 +126,7 @@ class ExaCommandRegistrationTests(unittest.TestCase):
                 self.assertIs(parameter.default, inspect.Parameter.empty)
 
 
-class ExaCleanConfirmationTests(unittest.IsolatedAsyncioTestCase):
-    @classmethod
-    def setUpClass(cls):
-        _install_stubs()
-        cls.module = importlib.import_module(MODULE_NAME)
-
+class ExaCleanConfirmationTests(PluginTestMixin, unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.plugin = self.module.ExaWebSearchPlugin(FakeContext(), {})
         self.service = FakeCleanupService()
@@ -379,15 +180,11 @@ class ExaCleanConfirmationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("超时", second.text)
 
 
-class ExaCompletionDeliveryTests(unittest.IsolatedAsyncioTestCase):
-    @classmethod
-    def setUpClass(cls):
-        _install_stubs()
-        cls.module = importlib.import_module(MODULE_NAME)
-
+class ExaCompletionDeliveryTests(PluginTestMixin, unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp_dir.cleanup)
+        self.addAsyncCleanup(asyncio.get_running_loop().shutdown_default_executor)
         self.data_dir = Path(self.temp_dir.name)
         data_patch = patch.object(
             self.module.StarTools, "get_data_dir", return_value=self.data_dir
@@ -633,6 +430,8 @@ class ExaCompletionDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(saved.notification_status, "failed")
 
     async def test_ordinary_stats_does_not_send_long_result_file(self):
+        from astrbot_plugin_exa_web_search.tools.exa_tasks import CapacityStatus
+
         task = await self.completed_task("长正文" * 1000)
         self.plugin._task_service = SimpleNamespace(
             get_task=AsyncMock(
@@ -654,12 +453,7 @@ class ExaCompletionDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assert_no_exports()
 
 
-class ExaRequestSafetyTests(unittest.IsolatedAsyncioTestCase):
-    @classmethod
-    def setUpClass(cls):
-        _install_stubs()
-        cls.module = importlib.import_module(MODULE_NAME)
-
+class ExaRequestSafetyTests(PluginTestMixin, unittest.IsolatedAsyncioTestCase):
     async def test_invalid_base_url_fails_before_tool_registration(self):
         for base_url in ("", "  ", "not-a-url", "https://api.exa.ai/search"):
             with self.subTest(base_url=base_url):
@@ -761,11 +555,10 @@ class ExaRequestSafetyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(agent_tool.parameters["required"], ["query"])
 
 
-class ExaAgentSearchToolTests(unittest.IsolatedAsyncioTestCase):
+class ExaAgentSearchToolTests(PluginTestMixin, unittest.IsolatedAsyncioTestCase):
     @classmethod
     def setUpClass(cls):
-        _install_stubs()
-        importlib.import_module(MODULE_NAME)
+        super().setUpClass()
         from astrbot_plugin_exa_web_search.tools.exa_tools import (
             ExaAgentSearchTool,
             build_search_tool_payload,
@@ -790,7 +583,7 @@ class ExaAgentSearchToolTests(unittest.IsolatedAsyncioTestCase):
         import json as _json
 
         created = {}
-        record = TaskRecord(
+        record = self.module.TaskRecord(
             task_id="r-20260924-0007",
             run_id=None,
             key_slot=0,

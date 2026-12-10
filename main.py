@@ -19,6 +19,7 @@ from astrbot.core.utils.session_waiter import (
     session_waiter,
 )
 
+from .service_protocol import ExaService
 from .tools.exa_agent import (
     ExaAgentClient,
     normalize_agent_effort,
@@ -438,28 +439,35 @@ class ExaWebSearchPlugin(Star):
             except Exception as exc:
                 logger.error(f"[{PLUGIN_NAME}] Agent 任务归档初始化失败: {exc}")
         self._public_service.mark_initialized()
-
-    def get_service(self, api_version: int = 1) -> ExaPublicService:
-        """获取公开服务（SDK v1）；调用前通过 get_status()/wait_ready() 确认可用状态。"""
-        return self._public_service.for_api_version(api_version)
+        try:
+            self.context.service.provide((ExaService, self._public_service))
+        except Exception:
+            await self.terminate()
+            raise
 
     async def terminate(self):
-        """插件销毁：先拒绝新的 SDK 请求，再关闭任务服务与 HTTP 会话。"""
+        """排空已经受理的服务请求，再关闭 Agent 和 HTTP 会话。"""
+        teardown = asyncio.create_task(self._drain_and_close())
         try:
-            await self._public_service.close()
+            await asyncio.shield(teardown)
+        except asyncio.CancelledError:
+            await asyncio.shield(teardown)
+            raise
+
+    async def _drain_and_close(self) -> None:
+        await self._public_service.close()
+        try:
+            if self._task_service:
+                try:
+                    await self._task_service.shutdown()
+                finally:
+                    self._task_service = None
         finally:
-            try:
-                if self._task_service:
-                    try:
-                        await self._task_service.shutdown()
-                    finally:
-                        self._task_service = None
-            finally:
-                if self._session and not self._session.closed:
-                    try:
-                        await self._session.close()
-                    finally:
-                        self._session = None
+            if self._session and not self._session.closed:
+                try:
+                    await self._session.close()
+                finally:
+                    self._session = None
 
     def _get_session(self) -> aiohttp.ClientSession:
         """获取或创建 aiohttp 会话。"""
@@ -649,7 +657,7 @@ class ExaWebSearchPlugin(Star):
         user_identifier: str = "",
         timeout: int | None = None,
     ) -> list[dict]:
-        """调用 Exa search 端点；返回结果列表，保持 SDK v1 兼容。"""
+        """调用 Exa search 端点并返回结果列表。"""
         data = await self._exa_search_response(
             query,
             num_results=num_results,
