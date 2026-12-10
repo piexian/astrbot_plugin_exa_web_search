@@ -9,7 +9,13 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from tests.exa_unit_support import FakeContext, FakeFile, FakePlain, PluginTestMixin
+from tests.exa_unit_support import (
+    FakeContext,
+    FakeFile,
+    FakeNotificationEvent,
+    FakePlain,
+    PluginTestMixin,
+)
 
 
 class FakeController:
@@ -193,11 +199,23 @@ class ExaCompletionDeliveryTests(PluginTestMixin, unittest.IsolatedAsyncioTestCa
         self.addCleanup(data_patch.stop)
         self.context = FakeContext()
         self.context.send_message = AsyncMock(return_value=True)
+        self.install_qq_platform("qq_official", "qq_official")
         self.plugin = self.module.ExaWebSearchPlugin(self.context, {})
         self.archive = self.module.TaskArchive(self.data_dir / "tasks.sqlite3", 10)
         await self.archive.initialize()
         self.client = SimpleNamespace(create_run=AsyncMock())
         self.service = self.make_service(self.archive)
+
+    def install_qq_platform(self, name, platform_id):
+        scenes, message_ids = {}, {}
+        platform = SimpleNamespace(
+            meta=lambda: SimpleNamespace(name=name, id=platform_id),
+            _allow_group_proactive_send=True,
+            remember_session_scene=scenes.__setitem__,
+            remember_session_message_id=message_ids.__setitem__,
+        )
+        self.context.platform_manager.platform_insts = [platform]
+        return scenes, message_ids
 
     def make_service(self, archive):
         service = self.module.AgentTaskService(
@@ -213,14 +231,21 @@ class ExaCompletionDeliveryTests(PluginTestMixin, unittest.IsolatedAsyncioTestCa
         self.addAsyncCleanup(service.shutdown)
         return service
 
-    async def completed_task(self, body):
+    async def completed_task(
+        self,
+        body,
+        *,
+        umo="qq_official:GroupMessage:group-1",
+        scene="group",
+        message_id="original-message",
+    ):
         task = await self.archive.reserve_task(
             "private query",
             0,
             2,
-            notification_session="qq_official:GroupMessage:group-1",
-            notification_scene="group",
-            notification_message_id="original-message",
+            notification_session=umo,
+            notification_scene=scene,
+            notification_message_id=message_id,
         )
         return await self.archive.update_task(
             task.task_id, status="completed", result={"text": body}
@@ -231,12 +256,6 @@ class ExaCompletionDeliveryTests(PluginTestMixin, unittest.IsolatedAsyncioTestCa
 
     async def test_short_completion_is_only_task_id_and_body(self):
         task = await self.completed_task("完整正文")
-        platform = SimpleNamespace(
-            meta=lambda: SimpleNamespace(id="qq_official"),
-            remember_session_scene=lambda *_: None,
-            remember_session_message_id=lambda *_: None,
-        )
-        self.context.platform_manager = SimpleNamespace(platform_insts=[platform])
 
         await self.service._notify_task(task.task_id)
 
@@ -247,6 +266,64 @@ class ExaCompletionDeliveryTests(PluginTestMixin, unittest.IsolatedAsyncioTestCa
         saved = await self.archive.get_task(task.task_id)
         self.assertEqual(saved.notification_status, "sent")
         self.assert_no_exports()
+
+    async def test_qq_delivery_restores_sender_cache_key_but_sends_original_umo(self):
+        cases = (
+            ("GroupMessage:sender_with_parts_room", "group", "", "room", "group"),
+            ("GroupMessage:sender_with_parts_ch", "channel", "src", "ch", "channel"),
+            ("FriendMessage:user_id", "", "", "user_id", "friend"),
+            ("FriendMessage:user_id", "channel", "dm-src", "user_id", "friend"),
+        )
+        for adapter in ("qq_official", "qq_official_webhook"):
+            for target, scene, message_id, cache_key, expected_scene in cases:
+                with self.subTest(adapter=adapter, target=target, scene=scene):
+                    umo = f"custom-id:{target}"
+                    task = await self.completed_task(
+                        "result", umo=umo, scene=scene, message_id=message_id
+                    )
+                    scenes, message_ids = self.install_qq_platform(adapter, "custom-id")
+                    sent = []
+
+                    async def capture(origin, _chain):
+                        sent.append((origin, scenes.copy(), message_ids.copy()))
+                        return True
+
+                    self.context.send_message.side_effect = capture
+                    await self.service._notify_task(task.task_id)
+                    ids = {cache_key: message_id} if message_id else {}
+                    self.assertEqual(sent, [(umo, {cache_key: expected_scene}, ids)])
+                    saved = await self.archive.get_task(task.task_id)
+                    self.assertEqual(saved.notification_session, umo)
+                    self.assertEqual(saved.notification_status, "sent")
+
+    async def test_missing_persisted_qq_route_fails_without_file_or_text_delivery(self):
+        for adapter in ("qq_official", "qq_official_webhook"):
+            scenes, message_ids = self.install_qq_platform(adapter, "custom-id")
+            scenes["room"], message_ids["room"] = "group", "unrelated-cached-id"
+            for scene, message_id in (
+                ("", ""),
+                ("", "saved"),
+                ("channel", ""),
+                ("friend", "saved"),
+            ):
+                with self.subTest(adapter=adapter, scene=scene, message_id=message_id):
+                    task = await self.completed_task(
+                        "长正文" * 1000,
+                        umo="custom-id:GroupMessage:member_room",
+                        scene=scene,
+                        message_id=message_id,
+                    )
+                    await self.service._notify_task(task.task_id)
+                    saved = await self.archive.get_task(task.task_id)
+                    self.assertEqual(saved.notification_status, "failed")
+                    self.assertEqual(saved.notification_attempts, 3)
+                    self.assertIn("QQ", saved.notification_error)
+                    self.assertEqual(saved.notification_text, "")
+                    self.assertEqual(saved.notification_text_offset, 0)
+                    self.context.send_message.assert_not_awaited()
+                    self.assertEqual(scenes, {"room": "group"})
+                    self.assertEqual(message_ids, {"room": "unrelated-cached-id"})
+                    self.assertFalse((self.data_dir / "exports").exists())
 
     async def test_text_limit_and_long_file_lifetime(self):
         task = await self.completed_task("placeholder")
@@ -280,11 +357,21 @@ class ExaCompletionDeliveryTests(PluginTestMixin, unittest.IsolatedAsyncioTestCa
 
     async def test_file_rejection_falls_back_to_complete_bounded_text(self):
         body = ("中文正文与链接 https://example.com/article\n\n" * 100) + "最后一段"
-        task = await self.completed_task(body)
+        umo = "custom-id:GroupMessage:sender_ch"
+        scenes, message_ids = self.install_qq_platform(
+            "qq_official_webhook", "custom-id"
+        )
+        task = await self.completed_task(
+            body, umo=umo, scene="channel", message_id="src"
+        )
+        routes = []
         delivered = []
         files = []
 
-        async def reject_file(_origin, chain):
+        async def reject_file(origin, chain):
+            routes.append((origin, scenes.get("ch"), message_ids.get("ch")))
+            scenes.clear()
+            message_ids["ch"] = "later-message"
             component = chain.chain[0]
             if isinstance(component, FakeFile):
                 files.append(component.name)
@@ -297,6 +384,7 @@ class ExaCompletionDeliveryTests(PluginTestMixin, unittest.IsolatedAsyncioTestCa
         await self.service._notify_task(task.task_id)
 
         self.assertEqual(files, [f"{task.task_id}.md"])
+        self.assertEqual(routes, [(umo, "channel", "src")] * (1 + len(delivered)))
         self.assertTrue(all(0 < len(chunk) <= 1500 for chunk in delivered))
         self.assertEqual("".join(delivered), f"{task.task_id}\n\n{body}")
         saved = await self.archive.get_task(task.task_id)
@@ -570,7 +658,7 @@ class ExaAgentSearchToolTests(PluginTestMixin, unittest.IsolatedAsyncioTestCase)
     @staticmethod
     def _event():
         return SimpleNamespace(
-            unified_msg_origin="qq:group_1:session",
+            unified_msg_origin="qq:GroupMessage:session",
             get_platform_name=lambda: "qq",
             get_sender_id=lambda: "42",
         )
@@ -614,7 +702,51 @@ class ExaAgentSearchToolTests(PluginTestMixin, unittest.IsolatedAsyncioTestCase)
         self.assertEqual(created["effort"], "high")
         self.assertEqual(created["output_schema"], {"type": "object"})
         self.assertEqual(created["previous_task_id"], "r-1")
-        self.assertEqual(created["notification_session"], "qq:group_1:session")
+        self.assertEqual(created["notification_session"], "qq:GroupMessage:session")
+
+    async def test_command_and_llm_use_the_same_qq_button_source_message(self):
+        context = FakeContext()
+        plugin = self.module.ExaWebSearchPlugin(context, {})
+        task = SimpleNamespace(task_id="r-example", status="running", query="q")
+        create = AsyncMock(return_value=SimpleNamespace(task=task, warning=""))
+        plugin._task_service = SimpleNamespace(
+            create_task=create,
+            capacity_status=AsyncMock(return_value=SimpleNamespace(warning="")),
+        )
+        tool = next(tool for tool in context.tools if tool.name == "exa-agent-search")
+        umo = "custom-id:GroupMessage:sender_ch"
+        for platform in ("qq_official", "qq_official_webhook"):
+            for source in ("channel-message", None):
+                with self.subTest(platform=platform, source=source):
+                    event = FakeNotificationEvent(
+                        umo,
+                        platform,
+                        raw=SimpleNamespace(scene="guild", channel_id="ch"),
+                        message_id="interaction-id",
+                        button=SimpleNamespace(source_message_id=source),
+                    )
+                    event.get_message_str = lambda: "/exa -r q"
+                    event.plain_result = str
+                    create.reset_mock()
+                    command_result = await anext(
+                        plugin.exa_research_command(event, "q")
+                    )
+                    tool_result = await tool.run(event, "q")
+                    if source is None:
+                        self.assertIn("message_id", command_result)
+                        self.assertTrue(
+                            tool_result.startswith("Error: invalid_request:")
+                        )
+                        create.assert_not_awaited()
+                    else:
+                        self.assertIn(task.task_id, command_result)
+                        self.assertIn(task.task_id, tool_result)
+                        self.assertEqual(create.await_count, 2)
+                        for creation in create.await_args_list:
+                            fields = creation.kwargs
+                            self.assertEqual(fields["notification_session"], umo)
+                            self.assertEqual(fields["notification_scene"], "channel")
+                            self.assertEqual(fields["notification_message_id"], source)
 
     async def test_missing_service_maps_to_agent_unavailable(self):
         result = await self._tool(None).run(self._event(), "q")

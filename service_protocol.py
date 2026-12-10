@@ -98,8 +98,10 @@ class ExaService(Protocol):
     ) -> dict[str, Any]:
         """以 plugin_id 预约并创建研究任务，返回 task 和 warning；结果未知时不重复创建。
 
-        省略 notification 时不通知；传入时必填 umo（平台 ID:消息类型:会话 ID），可附 scene、message_id。
-        scene 可省略、留空或取 group、channel、friend；无效通知在预约前报 invalid_request。
+        notification 为 None 时不通知，无需消息事件；否则仅接受活动入站消息事件（event_kind 为 message），
+        且 umo 必须等于该事件的 unified_msg_origin。
+        QQ 路由从该事件提取，频道必须有来源消息 ID；非空 scene（group、channel、friend）和 message_id 仅供核对。
+        无效通知在预约和付费前报 invalid_request。
         output_schema 接受 JSON 对象或其文本；previous_task_id 可续跑同归属的已完成任务。
         """
         ...

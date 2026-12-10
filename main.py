@@ -46,6 +46,11 @@ from .tools.exa_files import (
     render_task_markdown,
     render_task_stats,
 )
+from .tools.exa_notifications import (
+    NotificationRouteError,
+    event_notification_route,
+    prepare_notification_delivery,
+)
 from .tools.exa_response import normalize_cost_total
 from .tools.exa_search import (
     MIN_TIMEOUT_SECONDS,
@@ -234,24 +239,6 @@ class _AdminSessionFilter(SessionFilter):
         return _admin_session_id(event)
 
 
-# 插件主类
-def _notification_scene(event: AstrMessageEvent) -> str:
-    if event.get_platform_name() != "qq_official":
-        return ""
-    raw_message = getattr(event.message_obj, "raw_message", None)
-    if getattr(raw_message, "group_openid", None):
-        return "group"
-    if getattr(raw_message, "channel_id", None):
-        return "channel"
-    return "friend" if event.is_private_chat() else ""
-
-
-def _notification_message_id(event: AstrMessageEvent) -> str:
-    if event.get_platform_name() != "qq_official":
-        return ""
-    return str(getattr(event.message_obj, "message_id", "") or "")
-
-
 class ExaWebSearchPlugin(Star):
     def __init__(self, context: Context, config: dict = None):
         super().__init__(context)
@@ -283,29 +270,29 @@ class ExaWebSearchPlugin(Star):
     async def _send_agent_completion_notification(
         self, task: TaskRecord, body: str, *, archive: TaskArchive
     ) -> None:
+        send = prepare_notification_delivery(self.context, task)
         message = render_completion_notification(task.task_id, body)
         if task.notification_text:
             message = task.notification_text
         elif len(message) <= AUTO_NOTIFICATION_TEXT_LIMIT:
-            await self._send_agent_notification_chain(
-                task, MessageChain([Comp.Plain(text=message)])
-            )
+            await send(MessageChain([Comp.Plain(text=message)]))
             return
         else:
             try:
                 async with completion_notification_file(
                     StarTools.get_data_dir(), task.task_id, body
                 ) as path:
-                    await self._send_agent_notification_chain(
-                        task, MessageChain([Comp.File(name=path.name, file=str(path))])
+                    await send(
+                        MessageChain([Comp.File(name=path.name, file=str(path))])
                     )
             except (
+                NotificationRouteError,
                 TimeoutError,
                 asyncio.TimeoutError,
                 ConnectionError,
                 aiohttp.ClientConnectionError,
             ):
-                # 网络结果不确定时交给通知重试，避免立即另发一份正文。
+                # 路由错误和网络结果不确定时都交给通知重试。
                 raise
             except Exception as exc:
                 logger.warning(
@@ -320,31 +307,9 @@ class ExaWebSearchPlugin(Star):
 
         offset = task.notification_text_offset
         for chunk in notification_text_chunks(message, offset):
-            await self._send_agent_notification_chain(
-                task, MessageChain([Comp.Plain(text=chunk)])
-            )
+            await send(MessageChain([Comp.Plain(text=chunk)]))
             offset += len(chunk)
             await archive.advance_notification_text(task.task_id, offset)
-
-    async def _send_agent_notification_chain(
-        self, task: TaskRecord, chain: MessageChain
-    ) -> None:
-        platform_id, _, session_id = task.notification_session.split(":", 2)
-        platform_manager = getattr(self.context, "platform_manager", None)
-        for platform in getattr(platform_manager, "platform_insts", []):
-            if platform.meta().id != platform_id:
-                continue
-            remember_scene = getattr(platform, "remember_session_scene", None)
-            if task.notification_scene and callable(remember_scene):
-                remember_scene(session_id, task.notification_scene)
-            remember_message_id = getattr(platform, "remember_session_message_id", None)
-            if task.notification_message_id and callable(remember_message_id):
-                remember_message_id(session_id, task.notification_message_id)
-            break
-
-        sent = await self.context.send_message(task.notification_session, chain)
-        if not sent:
-            raise RuntimeError("AstrBot 未找到任务发起会话对应的平台。")
 
     async def initialize(self):
         """插件初始化：校验 API Key 并恢复 Agent 任务。"""
@@ -872,11 +837,12 @@ class ExaWebSearchPlugin(Star):
             query, continue_task_id = parse_research_request(
                 extract_exa_payload(event.get_message_str())
             )
+            session, scene, message_id = event_notification_route(event)
             outcome = await service.create_task(
                 query,
-                notification_session=event.unified_msg_origin,
-                notification_scene=_notification_scene(event),
-                notification_message_id=_notification_message_id(event),
+                notification_session=session,
+                notification_scene=scene,
+                notification_message_id=message_id,
                 previous_task_id=continue_task_id,
             )
             capacity = await service.capacity_status()

@@ -10,9 +10,10 @@ from copy import deepcopy
 from functools import wraps
 from typing import TYPE_CHECKING, Any
 
-from astrbot.api.platform import MessageSession
+from astrbot.core.platform.astr_message_event import current_message_event
 
 from ..service_protocol import ExaService
+from .exa_notifications import NotificationRouteError, event_notification_route
 
 if TYPE_CHECKING:
     from ..main import ExaWebSearchPlugin
@@ -340,28 +341,30 @@ class ExaPublicService(ExaService):
                     f"notification.{field} 必须是不带首尾空白的可打印字符串",
                 )
 
-        umo = notification.get("umo", "")
+        event = current_message_event.get()
+        if (
+            event is None
+            or not event._execution_active
+            or event.event_kind != "message"
+        ):
+            raise PluginServiceError(
+                "invalid_request", "指定通知目标需要当前活动的入站消息事件"
+            )
+        if notification.get("umo") != event.unified_msg_origin:
+            raise PluginServiceError(
+                "invalid_request", "notification.umo 必须与当前活动事件的 UMO 完全一致"
+            )
         try:
-            session = MessageSession.from_str(umo)
-        except ValueError as exc:
-            raise PluginServiceError(
-                "invalid_request",
-                "notification.umo 必填，格式为“平台 ID:消息类型:会话 ID”",
-            ) from exc
-        parts = (session.platform_id, session.session_id)
-        if any(not part or part != part.strip() for part in parts):
-            raise PluginServiceError(
-                "invalid_request",
-                "notification.umo 的平台和会话 ID 不能为空或带首尾空白",
-            )
-
-        scene = notification.get("scene", "")
-        if scene not in ("", "group", "channel", "friend"):
-            raise PluginServiceError(
-                "invalid_request",
-                "notification.scene 只接受 group、channel、friend 或空字符串",
-            )
-        return umo, scene, notification.get("message_id", "")
+            umo, scene, message_id = event_notification_route(event)
+        except NotificationRouteError as exc:
+            raise PluginServiceError("invalid_request", str(exc)) from exc
+        for field, actual in (("scene", scene), ("message_id", message_id)):
+            hint = notification.get(field)
+            if hint and hint != actual:
+                raise PluginServiceError(
+                    "invalid_request", f"notification.{field} 与当前事件不符"
+                )
+        return umo, scene, message_id
 
     @_submission
     async def agent_create(

@@ -7,9 +7,15 @@ import tempfile
 import unittest
 from collections import deque
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from tests.exa_unit_support import FakeContext, PluginTestMixin
+from tests.exa_unit_support import (
+    FakeContext,
+    FakeNotificationEvent,
+    PluginTestMixin,
+    active_message_event,
+)
 
 SNAPSHOT_FIELDS = {
     "task_id",
@@ -470,34 +476,115 @@ class AgentBusinessTests(PluginTestMixin, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(saved.status, "completed")
         self.assertEqual(self.notifications, [])
 
-    async def test_notification_fields_reach_the_owned_reservation(self):
+    async def test_qq_notification_persists_event_route_on_both_adapters(self):
         cases = (
-            {
-                "umo": "qq:GroupMessage:group:topic",
-                "scene": "group",
-                "message_id": "msg-9",
-            },
-            {"umo": "qq:GroupMessage:channel", "scene": "channel"},
-            {"umo": "qq:FriendMessage:person", "scene": "friend"},
-            {"umo": "matrix:OtherMessage:room:thread"},
+            ("GroupMessage:sender_room", {"group_openid": "room"}, "group", "msg", {}),
+            ("GroupMessage:sender_room", {"group_openid": "room"}, "group", "", {}),
+            ("GroupMessage:sender_ch", {"channel_id": "ch"}, "channel", "ch-msg", {}),
+            (
+                "FriendMessage:user_id",
+                {"channel_id": "dm"},
+                "friend",
+                "dm-msg",
+                {"scene": "friend", "message_id": "dm-msg"},
+            ),
         )
-        self.service.max_concurrency = len(cases)
+        self.service.max_concurrency = 2 * len(cases)
         self.client.hold_get = asyncio.Event()
-        for index, notification in enumerate(cases):
-            with self.subTest(notification=notification):
-                self.client.create_responses.append(remote("running", f"run-{index}"))
-                result = await self.facade.agent_create(
-                    "owner", "q", notification=notification
+        for platform in ("qq_official", "qq_official_webhook"):
+            for index, (target, raw, scene, message_id, hints) in enumerate(cases):
+                with self.subTest(platform=platform, target=target, hints=hints):
+                    umo = f"instance:{target}"
+                    event = FakeNotificationEvent(
+                        umo, platform, raw=SimpleNamespace(**raw), message_id=message_id
+                    )
+                    self.client.create_responses.append(
+                        remote("running", f"{platform}-{index}")
+                    )
+                    with active_message_event(event):
+                        result = await self.facade.agent_create(
+                            "owner", "q", notification={"umo": umo, **hints}
+                        )
+                    saved = await self.archive.get_task(result["task"]["task_id"])
+                    self.assertEqual(saved.notification_session, umo)
+                    self.assertEqual(saved.notification_scene, scene)
+                    self.assertEqual(saved.notification_message_id, message_id)
+                    self.assertEqual(saved.notification_status, "pending")
+
+    async def test_active_agent_wakeup_can_only_create_without_notification(self):
+        umo = "matrix:FriendMessage:person"
+        wakeup = FakeNotificationEvent(umo, "matrix")
+        wakeup.event_kind = "agent_wakeup"
+        with (
+            active_message_event(wakeup),
+            patch.object(
+                self.archive, "reserve_task", wraps=self.archive.reserve_task
+            ) as reserve,
+        ):
+            with self.assertRaises(self.public_api.PluginServiceError) as caught:
+                await self.facade.agent_create("owner", "q", notification={"umo": umo})
+            self.assertEqual(caught.exception.code, "invalid_request")
+            reserve.assert_not_awaited()
+            self.assertEqual(self.client.create_calls, [])
+
+            self.client.create_responses.append(remote("completed", text="done"))
+            result = await self.facade.agent_create("owner", "q", notification=None)
+            reserve.assert_awaited_once()
+        saved = await self.archive.get_task(result["task"]["task_id"])
+        self.assertEqual(saved.status, "completed")
+        self.assertEqual(saved.notification_status, "disabled")
+        self.assertEqual(len(self.client.create_calls), 1)
+        self.assertEqual(self.notifications, [])
+
+    async def test_non_qq_notification_uses_only_the_active_umo(self):
+        umo = "matrix:OtherMessage:room:thread"
+        event = FakeNotificationEvent(umo, "matrix", message_id="not-a-qq-id")
+        with active_message_event(event):
+            with self.assertRaises(self.public_api.PluginServiceError) as caught:
+                await self.facade.agent_create(
+                    "owner", "q", notification={"umo": umo, "message_id": "not-a-qq-id"}
                 )
-                saved = await self.archive.get_task(result["task"]["task_id"])
-                self.assertEqual(saved.notification_session, notification["umo"])
-                self.assertEqual(
-                    saved.notification_scene, notification.get("scene", "")
+            self.assertEqual(caught.exception.code, "invalid_request")
+            self.assertEqual(self.client.create_calls, [])
+            result = await self.create_task(
+                notification={"umo": umo, "scene": "", "message_id": ""}
+            )
+        saved = await self.archive.get_task(result["task"]["task_id"])
+        self.assertEqual(saved.notification_session, umo)
+        self.assertEqual(saved.notification_scene, "")
+        self.assertEqual(saved.notification_message_id, "")
+
+    async def test_invalid_qq_routes_never_reserve_or_charge(self):
+        umo = "bot:GroupMessage:member_room"
+        for platform in ("qq_official", "qq_official_webhook"):
+            for raw, message_id, hints in (
+                ({}, "msg", {"scene": "group"}),
+                ({"group_openid": "room", "channel_id": "room"}, "msg", {}),
+                ({"group_openid": "another"}, "msg", {}),
+                ({"group_openid": "room"}, "msg", {"scene": "channel"}),
+                ({"channel_id": "room"}, "msg", {"message_id": "forged"}),
+                ({"channel_id": "room"}, "", {"message_id": "caller-supplied"}),
+                ({"channel_id": "room"}, "", {}),
+            ):
+                event = FakeNotificationEvent(
+                    umo, platform, raw=SimpleNamespace(**raw), message_id=message_id
                 )
-                self.assertEqual(
-                    saved.notification_message_id, notification.get("message_id", "")
-                )
-                self.assertEqual(saved.notification_status, "pending")
+                with (
+                    self.subTest(platform=platform, raw=raw, hints=hints),
+                    active_message_event(event),
+                    patch.object(
+                        self.archive, "reserve_task", wraps=self.archive.reserve_task
+                    ) as reserve,
+                ):
+                    with self.assertRaises(
+                        self.public_api.PluginServiceError
+                    ) as caught:
+                        await self.facade.agent_create(
+                            "owner", "q", notification={"umo": umo, **hints}
+                        )
+                    self.assertEqual(caught.exception.code, "invalid_request")
+                    reserve.assert_not_awaited()
+        self.assertEqual(self.client.create_calls, [])
 
     async def test_agent_validates_schema_before_reservation(self):
         with patch.object(

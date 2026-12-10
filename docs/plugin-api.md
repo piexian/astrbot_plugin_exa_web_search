@@ -65,7 +65,11 @@ tasks = await service.agent_list(owner, limit=20)
 
 `plugin_id` 是调用方声明的归属标识，最长 128 个字符，不是同进程鉴权凭据。已有调用方应继续使用原标识，以便管理历史任务。查询和取消只接受完整本地任务号，先核对归属再访问远端；指令任务不能通过插件服务管理。所有归属共享并发上限和预算。
 
-创建默认不发通知。需要通知时传 `notification={"umo": event.unified_msg_origin}`；QQ 可附 `scene`（`group`、`channel` 或 `friend`）和 `message_id`。只传这些字符串，不传事件对象。无效通知目标在预约和收费请求前被拒绝。远端创建结果未知时会保留本地任务号并返回 `warning`；调用方应查询已有任务，不要直接重建。
+创建默认不发通知，也不要求有消息事件。需要通知时，在当前消息处理函数里传 `notification={"umo": event.unified_msg_origin}`。服务只向这条消息的会话发送；如果目标不匹配、事件已结束或 QQ 路由信息不足，会在预约和收费前报 `invalid_request`。
+
+QQ 官方和 Webhook 的群、频道、私聊场景及所需消息 ID 会从事件保存。调用方不用填写 `scene` 或 `message_id`，非空提示只用于核对。旧任务如果缺少区分群与频道的路由信息，通知重试耗尽后记为 `failed`，任务结果仍可查询。
+
+远端创建结果未知时会保留本地任务号并返回 `warning`。调用方应查询已有任务，不要直接重建。
 
 快照只包含 `task_id`、`run_id`、`status`、`query`、`result`、`sources`、`cost`、`error`、`created_at`、`updated_at`、`completed_at` 和 `owner_plugin_id`。
 

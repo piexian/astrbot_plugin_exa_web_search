@@ -30,3 +30,13 @@ class SearchConsumer(Star):
         service = await self.context.service.require(PROVIDER, SERVICE)
         rows = await service.search(str(query), num_results=1)
         yield event.plain_result(rows[0]["title"])
+
+    @filter.command("exataskprobe")
+    async def research(self, event: AstrMessageEvent):
+        service = await self.context.service.require(PROVIDER, SERVICE)
+        result = await service.agent_create(
+            "tests/exa_test_consumer",
+            "research",
+            notification={"umo": event.unified_msg_origin},
+        )
+        yield event.plain_result(result["task"]["task_id"])

@@ -11,7 +11,14 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-from tests.exa_unit_support import PACKAGE, PROJECT_ROOT, FakeContext, PluginTestMixin
+from tests.exa_unit_support import (
+    PACKAGE,
+    PROJECT_ROOT,
+    FakeContext,
+    FakeNotificationEvent,
+    PluginTestMixin,
+    active_message_event,
+)
 
 
 def make_service(public_api, raw_keys):
@@ -150,6 +157,9 @@ class AdmissionTests(PluginTestMixin, unittest.IsolatedAsyncioTestCase):
         create = AsyncMock(side_effect=AssertionError("reservation reached"))
         plugin._task_service = SimpleNamespace(create_task=create)
         umo = "qq:GroupMessage:group-1"
+        event = FakeNotificationEvent(
+            umo, "qq_official", raw=SimpleNamespace(group_openid="group-1")
+        )
         for notification in (
             True,
             [],
@@ -170,10 +180,41 @@ class AdmissionTests(PluginTestMixin, unittest.IsolatedAsyncioTestCase):
             {"umo": umo, "scene": "guild"},
             {"umo": umo, "scene": "c2c"},
         ):
-            with self.subTest(notification=notification):
+            with self.subTest(notification=notification), active_message_event(event):
                 with self.assertRaises(self.public_api.PluginServiceError) as caught:
                     await service.agent_create("owner", "q", notification=notification)
                 self.assertEqual(caught.exception.code, "invalid_request")
+        create.assert_not_awaited()
+
+    async def test_notification_requires_a_live_same_origin_event(self):
+        plugin, service = make_service(self.public_api, ["fixture-key"])
+        create = AsyncMock(side_effect=AssertionError("reservation reached"))
+        plugin._task_service = SimpleNamespace(create_task=create)
+        umo = "bot:GroupMessage:sender_room"
+        event = FakeNotificationEvent(
+            umo, "qq_official", raw=SimpleNamespace(group_openid="room")
+        )
+
+        async def rejected(target):
+            with self.assertRaises(self.public_api.PluginServiceError) as caught:
+                await service.agent_create("owner", "q", notification={"umo": target})
+            self.assertEqual(caught.exception.code, "invalid_request")
+
+        await rejected(umo)
+        release = asyncio.Event()
+
+        async def inherited_call():
+            await release.wait()
+            self.assertIs(self.public_api.current_message_event.get(), event)
+            self.assertFalse(event._execution_active)
+            await rejected(umo)
+
+        with active_message_event(event):
+            await rejected("bot:GroupMessage:other_room")
+            await rejected("other:GroupMessage:sender_room")
+            inherited = asyncio.create_task(inherited_call())
+        release.set()
+        await inherited
         create.assert_not_awaited()
 
 
