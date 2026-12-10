@@ -1,0 +1,60 @@
+name: Publish Release
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+
+jobs:
+  release:
+    if: >-
+      github.ref == 'refs/heads/master' &&
+      (github.event_name == 'push' ||
+       (github.event_name == 'workflow_dispatch' && github.event.inputs.publish == 'true'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: publish-${{ inputs.tag }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: exa-plugin-package
+          path: package
+      - name: Publish the verified plugin ZIP
+        working-directory: package
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          drafts=$(gh api --paginate "$repo/releases?per_page=100" \
+            --jq ".[] | select(.tag_name == \"$TAG\") | .draft")
+          if grep -Fxq true <<< "$drafts"; then
+            echo "::error::Release $TAG 有未发布的草稿，请先人工处理草稿再重试。"
+            exit 1
+          fi
+          if grep -Fxq false <<< "$drafts"; then
+            echo "Release $TAG 已经发布，跳过。"
+            exit 0
+          fi
+
+          ref="refs/tags/$TAG"
+          target=$(git -c 'credential.helper=!gh auth git-credential' ls-remote \
+            "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$ref" "$ref^{}" |
+            awk 'NR == 1 { first = $1 } /\^\{\}$/ { peeled = $1 } END { print (peeled != "" ? peeled : first) }')
+          if [[ -z "$target" ]]; then
+            gh api --method POST "$repo/git/refs" -f ref="$ref" -f sha="$GITHUB_SHA" --silent
+          elif [[ "$target" != "$GITHUB_SHA" ]]; then
+            echo "::error::标签 $TAG 已指向 $target，当前提交是 $GITHUB_SHA。"
+            exit 1
+          fi
+
+          gh release create "$TAG" "astrbot_plugin_exa_web_search-$TAG.zip" \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --target "$GITHUB_SHA" \
+            --title "$TAG" --notes-file release-notes.md --generate-notes
