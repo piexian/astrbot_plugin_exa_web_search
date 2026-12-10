@@ -1,5 +1,13 @@
 <!-- 更新日志只记录插件用户最终可见的功能变化和插件运行行为变化；仓库整理、开发工具、测试、文档与 CI 等内部改动不记录，未发布版本的中间开发过程和阶段性修复不单独记录，按最终交付的插件用户可见行为归纳。 -->
 
+## v1.3.0 - 2026-12-11
+
+- 插件现在需要 AstrBot 4.30.4 或更高版本。其他插件请通过 `await context.service.require(...)` 获取原生 `exa-web-search` 服务，替换旧的 `get_service(1)` 入口。见[迁移说明](https://github.com/piexian/astrbot_plugin_exa_web_search/blob/v1.3.0/docs/plugin-api.md#从-sdk-v1-迁移)。
+- 新增 `exa-agent-status`：凭完整任务号查询升级后由本会话的 `exa-agent-search` 创建的任务，读取最近归档的状态、报告正文或结构化结果，不会重新请求 Exa 或重复发送通知。
+- 修复 QQ 官方适配器及其 Webhook 模式在路由缓存失效后无法向原群、频道或私聊发送 Agent 完成通知的问题。其他插件调用 `agent_create` 时，通知只能发回当前入站消息所在的会话。
+- GitHub Releases 提供可在 AstrBot 控制台上传安装的插件 ZIP。
+- 插件市场增加了作者主页链接。
+
 ## v1.2.1 - 2026-11-2
 
 - 更新README的可用兑换码
